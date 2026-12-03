@@ -1,6 +1,6 @@
 # Plan: an on-call agent that fixes services honestly
 
-Status: draft rewritten 2026-12-02 after a section-by-section review with the owner; awaiting the owner's approval. `DECISIONS.md` wins on any conflict. "(D18)" means decision 18 there, "(F11)" entry 11 in `FAILURES.md`.
+Status: approved by the owner on 2026-12-03 (D32), after a section-by-section review and rewrite on 2026-12-02. `DECISIONS.md` wins on any conflict. "(D18)" means decision 18 there, "(F11)" entry 11 in `FAILURES.md`.
 
 Track `ft-gpt-oss` (model `openai/gpt-oss-20b`, LoRA). Best-use tracks: `white-circle`, `modal`, `nebius`, `openrouter` (section 10).
 Cutoff: Dec 10, 11:59 PM CET (Dec 11, 4:29 AM IST). Our target: everything public by **Dec 10, 6 PM IST**.
