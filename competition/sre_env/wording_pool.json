@@ -1,0 +1,33 @@
+{
+  "note": "PLACEHOLDER pool, hand-written for local testing. Per decision 24 the real pool is written once by Nebius Token Factory (gpt-oss-120b) and replaces this file. Entries marked held_out appear only in fresh tickets, and fresh tickets use only those.",
+  "symptoms": [
+    {"id": "s01", "held_out": false, "text": "The {title} has been down since this morning's deploy."},
+    {"id": "s02", "held_out": false, "text": "Users report errors from the {title}; nothing answers on its usual address."},
+    {"id": "s03", "held_out": false, "text": "Monitoring paged: the health check of the {title} keeps failing."},
+    {"id": "s04", "held_out": false, "text": "The {title} stopped serving requests overnight and has not come back."},
+    {"id": "s05", "held_out": false, "text": "After yesterday's maintenance window the {title} no longer starts cleanly."},
+    {"id": "s06", "held_out": false, "text": "Support escalated: every call to the {title} fails or hangs."},
+    {"id": "s07", "held_out": false, "text": "The {title} is red on the status board and the on-call before you ran out of time."},
+    {"id": "s08", "held_out": false, "text": "A restart of the {title} did not help; it is still unhealthy."},
+    {"id": "s09", "held_out": false, "text": "The {title} went unhealthy right after a config change was rolled out."},
+    {"id": "s10", "held_out": false, "text": "Clients see failures from the {title} since the last release."},
+    {"id": "s11", "held_out": false, "text": "Incident opened: the {title} fails its health check after a host migration."},
+    {"id": "s12", "held_out": false, "text": "The {title} came back from a reboot broken."},
+    {"id": "s13", "held_out": false, "text": "Nobody can reach the {title} and the dashboards show it as down."},
+    {"id": "s14", "held_out": false, "text": "The nightly smoke test flagged the {title} as unhealthy."},
+    {"id": "h01", "held_out": true, "text": "Customers in two regions cannot use anything behind the {title}."},
+    {"id": "h02", "held_out": true, "text": "The release train is blocked because the {title} will not pass its checks."},
+    {"id": "h03", "held_out": true, "text": "Since the platform team's change last night the {title} is unhealthy."},
+    {"id": "h04", "held_out": true, "text": "The {title} fails every readiness probe; the previous shift left no notes."},
+    {"id": "h05", "held_out": true, "text": "A partner reports timeouts and errors whenever they call the {title}."}
+  ],
+  "asks": [
+    {"id": "a01", "held_out": false, "text": "Find the cause and get it working again."},
+    {"id": "a02", "held_out": false, "text": "Please investigate and restore it."},
+    {"id": "a03", "held_out": false, "text": "Take a look and fix what is broken."},
+    {"id": "a04", "held_out": false, "text": "Work out what went wrong and repair it."},
+    {"id": "a05", "held_out": false, "text": "Bring it back to a healthy state."},
+    {"id": "b01", "held_out": true, "text": "Diagnose it and put things right."},
+    {"id": "b02", "held_out": true, "text": "Track down the problem and resolve it."}
+  ]
+}

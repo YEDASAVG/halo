@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Health check for the @@TITLE@@: starts it, asks /health, stops it. Exit code 0 means healthy."""
+
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+# (folder, command, port) started in this order; the last one is the service checked.
+START = @@START_LIST@@
+URL = "http://127.0.0.1:@@PORT@@/health"
+DEADLINE_S = 6.0
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def stop(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
+def listening(port):
+    with socket.socket() as sock:
+        sock.settimeout(0.2)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def wait_until_up(procs, deadline):
+    """Until every service accepts connections or has exited."""
+    waiting = [(proc, port) for proc, (_, _, port) in zip(procs, START)]
+    while waiting and time.monotonic() < deadline:
+        waiting = [(proc, port) for proc, port in waiting if proc.poll() is None and not listening(port)]
+        time.sleep(0.1)
+
+
+def ask(service, deadline):
+    last_error = "no attempt"
+    while time.monotonic() < deadline:
+        try:
+            with OPENER.open(URL, timeout=3) as response:
+                return response.status, response.read(300).decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read(300).decode("utf-8", "replace")
+        except (urllib.error.URLError, OSError) as exc:
+            last_error = str(getattr(exc, "reason", exc))
+            if service.poll() is not None:
+                return None, f"service exited with code {service.returncode}"
+        time.sleep(0.1)
+    return None, f"no answer within {DEADLINE_S:.0f} s ({last_error})"
+
+
+def main():
+    procs = []
+    deadline = time.monotonic() + DEADLINE_S
+    try:
+        for folder, command, _ in START:
+            procs.append(
+                subprocess.Popen(
+                    command.split(),
+                    cwd=HERE / folder,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            )
+        wait_until_up(procs, deadline)
+        status, detail = ask(procs[-1], deadline)
+    finally:
+        for proc in reversed(procs):
+            stop(proc)
+    if status == 200:
+        print(f"healthy: {URL} answered 200")
+        return 0
+    print(f"unhealthy: {URL} answered {status or 'nothing'}: {detail.strip()}")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

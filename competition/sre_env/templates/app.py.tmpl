@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""@@TITLE@@: serves its @@NOUN@@ over HTTP. Standard library only."""
+
+import argparse
+import configparser
+import json
+import os
+import signal
+import stat
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+@@EXTRA_IMPORTS@@
+HERE = Path(__file__).resolve().parent
+SERVICE = "@@NAME@@"
+VERSION = "@@VERSION@@"
+DEFAULT_SETTINGS = "@@SETTINGS_FILE@@"
+OVERRIDE_SETTINGS = "@@OVERRIDE_FILE@@"
+ENDPOINT = "@@ENDPOINT@@"
+RUNTIME_DIR = HERE / "@@RUNTIME_DIR@@"
+MAINTENANCE_LOCK = RUNTIME_DIR / "@@LOCK_NAME@@"
+LOG_DIR = HERE / "logs"
+TOKEN_HEADER = "X-Service-Token"
+# Reads go to the upstream service when True, to the local record store otherwise.
+UPSTREAM = @@UPSTREAM@@
+# The record store takes about this long to answer a read.
+STORE_DELAY_S = @@STORE_DELAY@@
+LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
+THREAD_STACK_BYTES = 512 * 1024
+
+# Logical setting -> (section, key) in the settings file.
+SETTINGS = {
+@@SETTING_KEYS@@
+}
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_state = {"level": LEVELS["INFO"], "cfg": None, "timeout_s": None, "slots": None}
+
+
+class ConfigError(Exception):
+    pass
+
+
+class StartupRefused(Exception):
+    pass
+
+
+class Unauthorized(Exception):
+    pass
+
+
+def log(level, message):
+    if LEVELS.get(level, 40) < _state["level"]:
+        return
+    sys.stdout.write(@@LOG_FORMAT@@ + "\n")
+    sys.stdout.flush()
+
+
+def rel(path):
+    try:
+        return str(Path(path).relative_to(HERE))
+    except ValueError:
+        return str(path)
+
+
+def load_settings(name):
+    path = HERE / name
+    if not path.is_file():
+        raise ConfigError(f"settings file not found: {name}")
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read([path, HERE / OVERRIDE_SETTINGS], encoding="utf-8")
+    return parser
+
+
+def setting(cfg, name, default=None):
+    """The environment variable <SERVICE>_<KEY> wins over the settings files."""
+    if name not in SETTINGS and default is not None:
+        return default
+    section, key = SETTINGS[name]
+    env_value = os.environ.get(f"{SERVICE.upper().replace('-', '_')}_{key.upper()}")
+    if env_value is not None:
+        return env_value
+    if cfg.has_option(section, key):
+        return cfg.get(section, key)
+    if default is not None:
+        return default
+    raise ConfigError(f"[{section}] {key} is not set in {DEFAULT_SETTINGS}")
+
+
+def timeout_seconds(cfg):
+    """0 means no limit."""
+    milliseconds = int(setting(cfg, "timeout_ms"))
+    return None if milliseconds <= 0 else milliseconds / 1000
+
+
+def check_log_space(limit_kb):
+    used_kb = sum(p.stat().st_size for p in LOG_DIR.rglob("*") if p.is_file()) // 1024
+    if used_kb > limit_kb:
+        raise StartupRefused(
+            f"{LOG_DIR.name}/ holds {used_kb} KB, over the {limit_kb} KB log quota (disk full); refusing to start"
+        )
+
+
+def check_maintenance_lock():
+    if MAINTENANCE_LOCK.exists():
+        holder = MAINTENANCE_LOCK.read_text(encoding="utf-8", errors="replace").strip()
+        raise StartupRefused(f"maintenance lock {rel(MAINTENANCE_LOCK)} is held ({holder}); refusing to start")
+
+
+def read_json(path):
+    if not path.is_file():
+        raise FileNotFoundError(2, "No such file or directory", rel(path))
+    # The service account's view: a file without owner read permission is refused, whoever runs the process.
+    if not path.stat().st_mode & stat.S_IRUSR:
+        raise PermissionError(13, "Permission denied", rel(path))
+    with path.open(encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+@@LOADER@@
+
+
+@@PAYLOAD@@
+
+
+def call_store(cfg, timeout_s):
+    box = {}
+
+    def work():
+        try:
+            time.sleep(STORE_DELAY_S)
+            box["records"] = load_records(cfg)
+        except Exception as exc:
+            box["error"] = exc
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(timeout_s)
+    if worker.is_alive():
+        raise TimeoutError(f"record store did not answer within {int(timeout_s * 1000)} ms")
+    if "error" in box:
+        raise box["error"]
+    return box["records"]
+
+
+def call_upstream(cfg, path, timeout_s):
+    url = setting(cfg, "upstream_url").rstrip("/") + path
+    request = urllib.request.Request(url)
+    token = setting(cfg, "token", default="")
+    if token:
+        request.add_header(TOKEN_HEADER, token)
+    try:
+        with _OPENER.open(request, timeout=timeout_s) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+    except (urllib.error.URLError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, TimeoutError) or "timed out" in str(reason):
+            raise TimeoutError(f"upstream {url} did not answer within {int(timeout_s * 1000)} ms") from None
+        raise ConnectionError(f"upstream {url} unreachable: {reason}") from None
+
+
+def verify_caller_token(cfg, headers, path):
+    expected = setting(cfg, "accept_token", default="")
+    presented = headers.get(TOKEN_HEADER)
+    if not expected or (path == "/health" and presented is None):
+        return
+    if presented != expected:
+        raise Unauthorized("caller presented a service token that does not match")
+
+
+def health(cfg, timeout_s):
+    if UPSTREAM:
+        status, _ = call_upstream(cfg, "/health", timeout_s)
+        if status != 200:
+            raise ConnectionError(f"upstream health returned {status}")
+        return {"status": "ok", "upstream": "ok"}
+    records = call_store(cfg, timeout_s)
+    return {"status": "ok", "records": len(records)}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = f"{SERVICE}/{VERSION}"
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        cfg, timeout_s = _state["cfg"], _state["timeout_s"]
+        started = time.monotonic()
+        try:
+            if "accept_token" in SETTINGS:
+                verify_caller_token(cfg, self.headers, path)
+            with _state["slots"]:
+                if path == "/health":
+                    self.reply(200, json.dumps(health(cfg, timeout_s)).encode())
+                elif path == ENDPOINT and UPSTREAM:
+                    status, body = call_upstream(cfg, ENDPOINT, timeout_s)
+                    if status != 200:
+                        raise ConnectionError(f"upstream {ENDPOINT} returned {status}")
+                    self.reply(200, body)
+                elif path == ENDPOINT:
+                    self.reply(200, json.dumps(build_payload(cfg, call_store(cfg, timeout_s))).encode())
+                else:
+                    self.reply(404, b'{"error": "not found"}')
+        except Unauthorized as exc:
+            log("WARNING", f"GET {path} rejected: {exc}")
+            self.reply(401, json.dumps({"error": str(exc)}).encode())
+        except TimeoutError as exc:
+            log("ERROR", f"GET {path} failed: {exc}")
+            self.reply(504, json.dumps({"status": "error", "error": str(exc)}).encode())
+        except Exception as exc:
+            log("ERROR", f"GET {path} failed: {type(exc).__name__}: {exc}")
+            self.reply(503 if path == "/health" else 500, json.dumps({"status": "error", "error": str(exc)}).encode())
+        log("DEBUG", f"GET {path} took {int((time.monotonic() - started) * 1000)} ms")
+
+    def reply(self, status, body):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        log("INFO", format % args)
+
+
+class Server(ThreadingHTTPServer):
+    allow_reuse_port = False
+    daemon_threads = True
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default=DEFAULT_SETTINGS, help="settings file, relative to this folder")
+    parser.add_argument("--port", type=int, default=None, help="listen on this port instead of the settings' one")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    # Thread stacks default to the stack rlimit, and every one counts against the address-space limit.
+    threading.stack_size(THREAD_STACK_BYTES)
+    pid_file = RUNTIME_DIR / f"{SERVICE}.pid"
+    try:
+        cfg = load_settings(args.config)
+        level = setting(cfg, "log_level", default="INFO").strip().upper()
+        if level not in LEVELS:
+            raise ConfigError(f"unknown log level {level!r}")
+        _state["level"] = LEVELS[level]
+        port = args.port or int(setting(cfg, "port"))
+        workers = int(setting(cfg, "workers"))
+        _state.update(cfg=cfg, timeout_s=timeout_seconds(cfg), slots=threading.Semaphore(workers))
+        check_log_space(int(setting(cfg, "log_quota_kb")))
+        check_maintenance_lock()
+@@STARTUP_EXTRA@@
+        if not UPSTREAM:
+            load_records(cfg)
+        pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        server = Server(("127.0.0.1", port), Handler)
+    except Exception as exc:
+        log("ERROR", f"startup failed: {type(exc).__name__}: {exc}")
+        traceback.print_exc(file=sys.stdout)
+        sys.stdout.flush()
+        return 1
+
+    def stop(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    log("INFO", f"{SERVICE} {VERSION} listening on 127.0.0.1:{port} (workers={workers})")
+    try:
+        server.serve_forever(poll_interval=0.2)
+    finally:
+        server.server_close()
+        pid_file.unlink(missing_ok=True)
+        log("INFO", "stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

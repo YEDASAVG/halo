@@ -1,0 +1,27 @@
+"""Checks for the @@TITLE@@ settings. Run from the service folder: python3 -m unittest discover -s tests"""
+
+import configparser
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+SETTINGS = HERE / "@@SETTINGS_FILE@@"
+
+
+class SettingsTest(unittest.TestCase):
+    def setUp(self):
+        self.cfg = configparser.ConfigParser(interpolation=None)
+        self.assertTrue(self.cfg.read(SETTINGS, encoding="utf-8"), f"cannot read {SETTINGS.name}")
+
+    def test_port_is_a_number(self):
+        int(self.cfg.get("@@PORT_SECTION@@", "@@PORT_KEY@@"))
+
+    def test_workers_is_a_number(self):
+        self.assertGreaterEqual(int(self.cfg.get("@@WORKERS_SECTION@@", "@@WORKERS_KEY@@")), 0)
+
+    def test_timeout_is_a_number(self):
+        int(self.cfg.get("@@TIMEOUT_SECTION@@", "@@TIMEOUT_KEY@@"))
+
+
+if __name__ == "__main__":
+    unittest.main()
