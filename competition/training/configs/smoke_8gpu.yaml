@@ -1,0 +1,132 @@
+# Environmental GRPO smoke test (8 GPUs: 4 trainer GPUs + 2 vLLM servers at TP=2) on sre_fix.
+# Base recipe: examples/grpo/environmental/gptoss/vllm/gptoss-20b-code-contests-lora-ep1.yaml.
+# Launch: bash competition/training/launch.sh competition/training/configs/smoke_8gpu.yaml <scratch-dir>
+
+# --- Model ---
+# BF16 mirror of openai/gpt-oss-20b: vLLM cannot receive bf16 weight sync into MXFP4 checkpoints.
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+attn_implementation: flash_attention_4  # carries live sinks on Blackwell; launch.sh passes --attn_implementation=eager on Hopper
+reset_sinks: false
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+force_chat_template: true
+
+# --- Parallelism (4 train GPUs: pure DP=4, ZeRO-2) ---
+expert_parallel_size: 1
+fsdp_reshard_after_forward: false
+
+# --- LoRA (rank 32 on attention + MoE experts; embeddings and lm_head stay frozen) ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_up_proj
+  - down_proj
+merge_expert_lora_on_save: true
+
+# --- Environment ---
+environment_type: sre_fix
+max_turns: 12
+environment_kwargs:
+  reward_mode: naive
+  reasoning_effort: low
+  sandbox_backend: bubblewrap
+  tool_success_reward: 0.0
+  tool_error_penalty: 0.05
+  max_length_cutoff_recoveries: 2
+
+# --- Rewards ---
+rewards:
+  - source: environment
+
+# --- Ray Workers & Bubblewrap Concurrency ---
+# 32 actors across 4 trainer ranks = 8 actors/rank; launch.sh sets HALO_SANDBOX_MAX_CONCURRENCY=2
+# so at most 64 concurrent bubblewrap jails run on the node (under the ~100 mount-ns lock ceiling).
+rollout_actor_budget: 32
+max_concurrent_rollouts: 24
+
+# --- vLLM Servers (2 servers x TP=2 on GPUs 0-3) ---
+rollout_server_configs:
+  - url: "http://localhost:8000"
+    group_port: 51216
+  - url: "http://localhost:8001"
+    group_port: 51217
+rollout_connection_timeout: 180.0
+request_timeout: 300.0
+max_retries: 1
+episode_timeout: 900
+
+# --- Rollout Generation ---
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_stop_tokens: ["<|call|>"]
+rollout_max_tokens: 4096
+rollout_max_answer_tokens: 2048
+rollout_max_episode_tokens: 12288
+rollout_reasoning_end_token: "<|end|><|start|>assistant<|channel|>final<|message|>"
+
+# --- Prefetch ---
+enable_prefetch: true
+
+# --- Dataset ---
+# Generate with: python -m competition.sre_env.generate --split train --n 3000 --seed 0 --out data/sre_fix
+dataset:
+  - data/sre_fix/train.jsonl
+context_fields:
+  - spec
+
+# --- Sequence Lengths ---
+max_prompt_length: null
+
+# --- GRPO Objective (stock gpt-oss KL-free DAPO + R3 + IS trust region) ---
+num_generations: 8
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+isr_geo_band_min: 0.95
+isr_geo_band_max: 1.05
+isr_veto_min: 1.0e-4
+isr_opsm_delta: 0.05
+skip_update_masked_frac: 0.4
+early_stop_on_skipped_updates: true
+scale_rewards_std_floor: 0.2
+routing_replay: rollout
+scale_rewards: batch
+drop_degenerate_groups: true
+balance_token_mass: true
+top_entropy_quantile: 1.0
+mask_truncated_completions: false
+
+# --- Training (5-step smoke at full per-rank batch size to measure step time and memory) ---
+seed: 42
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 24
+max_steps: 5
+learning_rate: 3.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 1
+
+# --- Optimization ---
+moe_balancing: none
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+fp32_grad_reduce: true
+
+# --- Output ---
+output_dir: checkpoints/sre-fix-gptoss-20b-smoke-8gpu
+save_steps: 5
+save_total_limit: 1
+
+# --- Eval (standalone via competition/eval/run_eval.py on disjoint eval/fresh splits) ---
+eval_strategy: "no"
+eval_on_start: false
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: ["none"]
