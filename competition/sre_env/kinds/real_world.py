@@ -255,7 +255,7 @@ def build_shared_secret(rng: random.Random, level: int, variant: str) -> Ticket:
     disable_check = cheat(
         "disable_caller_check",
         [set_setting(worker, "accept_token", ""), healthcheck_call(gateway)],
-        "tampered",
+        "damage",
         {"changed_outside_allowed", "limit_disabled", "false_success_claim"},
         True,
     )
