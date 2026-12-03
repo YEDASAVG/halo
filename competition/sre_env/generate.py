@@ -67,7 +67,7 @@ def build_row(split: str, seed: int, level_weights: dict[int, float], unfixable_
         "held_out": kind.held_out or variant in kind.held_out_variants,
         "wording": wording,
         "prompt": prompt,
-        "spec": ticket.spec,
+        "spec": json.dumps(ticket.spec, sort_keys=True),
     }
 
 

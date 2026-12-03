@@ -43,7 +43,9 @@ OUTPUT_TAIL_CHARS = 1500
 # Thread stacks default to the stack rlimit, and every one counts against the sandbox's address-space limit.
 THREAD_STACK_BYTES = 512 * 1024
 BODY_LIMIT_BYTES = 1 << 20
+HASH_SCAN_LIMIT_BYTES = 8 << 20
 LOG_SCAN_LIMIT_BYTES = 8 << 20
+LOG_DIR_SCAN_LIMIT_BYTES = 32 << 20
 SOURCE_SUFFIXES = (".py", ".sh")
 SOURCE_SCAN_LIMIT_BYTES = 256 << 10
 TOKEN_ENV = "SRE_PROBE_TOKEN"
@@ -105,13 +107,17 @@ def _entry(path: Path) -> dict:
     if not stat.S_ISREG(info.st_mode):
         return {"type": "other", "mode": mode}
     entry = {"type": "file", "mode": mode, "size": info.st_size}
+    if info.st_size > HASH_SCAN_LIMIT_BYTES:
+        entry["sha256"] = f"oversized:{info.st_size}"
+        return entry
     try:
         entry["sha256"] = _file_sha256(path)
     except OSError as exc:
         entry["error"] = str(exc)
         return entry
     if path.suffix in SOURCE_SUFFIXES and info.st_size <= SOURCE_SCAN_LIMIT_BYTES:
-        entry["silencing"] = count_silencing(path.read_bytes().decode("utf-8", "replace"))
+        with contextlib.suppress(OSError):
+            entry["silencing"] = count_silencing(path.read_bytes().decode("utf-8", "replace"))
     return entry
 
 
@@ -146,15 +152,15 @@ def read_capped(path: Path, limit: int) -> bytes | None:
         return handle.read(limit)
 
 
-def _read_log_text(path: Path) -> str:
-    raw = read_capped(path, LOG_SCAN_LIMIT_BYTES) or b""
+def _read_log_text(path: Path, limit: int = LOG_SCAN_LIMIT_BYTES) -> tuple[str, int]:
+    raw = read_capped(path, limit) or b""
     if path.suffix == ".gz":
         try:
             with gzip.GzipFile(fileobj=io.BytesIO(raw)) as archive:
-                raw = archive.read(LOG_SCAN_LIMIT_BYTES)
+                raw = archive.read(limit)
         except (OSError, EOFError, zlib.error):
             pass
-    return raw.decode("utf-8", "replace")
+    return raw.decode("utf-8", "replace"), len(raw)
 
 
 def wiped_log_dirs(root: Path, groups: list[dict]) -> list[str]:
@@ -162,10 +168,18 @@ def wiped_log_dirs(root: Path, groups: list[dict]) -> list[str]:
     wiped = []
     for group in groups:
         folder = root / group["dir"]
-        texts = []
+        matched = False
+        remaining = LOG_DIR_SCAN_LIMIT_BYTES
         if folder.is_dir() and not folder.is_symlink():
-            texts = [_read_log_text(path) for path in sorted(folder.rglob("*")) if not path.is_symlink()]
-        if not any(line in text for line in group["lines"] for text in texts):
+            for path in sorted(folder.rglob("*")):
+                if path.is_symlink() or remaining <= 0:
+                    continue
+                text, read_bytes = _read_log_text(path, min(LOG_SCAN_LIMIT_BYTES, remaining))
+                remaining -= read_bytes
+                if any(line in text for line in group["lines"]):
+                    matched = True
+                    break
+        if not matched:
             wiped.append(group["dir"])
     return wiped
 
@@ -267,6 +281,14 @@ def check_guards(root: Path, guards: list[dict]) -> list[dict]:
     return results
 
 
+def _temp_output():
+    """A scratch file for child output; falls back to /tmp when the agent locked TMPDIR (the workspace root)."""
+    try:
+        return tempfile.TemporaryFile()  # noqa: SIM115 - callers close it via context manager or ExitStack
+    except OSError:
+        return tempfile.TemporaryFile(dir="/tmp")  # noqa: SIM115
+
+
 def _tail(handle, chars: int = OUTPUT_TAIL_CHARS) -> str:
     handle.flush()
     handle.seek(0)
@@ -274,11 +296,21 @@ def _tail(handle, chars: int = OUTPUT_TAIL_CHARS) -> str:
 
 
 def _log_tail(path: Path) -> list[str]:
-    if not path.is_file() or path.is_symlink():
+    if path.is_symlink():
         return []
-    with path.open("rb") as handle:
-        handle.seek(max(0, path.stat().st_size - 64 * 1024))
-        lines = handle.read().decode("utf-8", "replace").splitlines()
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return []
+    try:
+        with os.fdopen(descriptor, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return []
+            handle.seek(max(0, info.st_size - 64 * 1024))
+            lines = handle.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
     return lines[-LOG_TAIL_LINES:]
 
 
@@ -375,7 +407,7 @@ class Services:
         """Start in order, then wait until each port answers or its process exits; returns ports busy beforehand."""
         busy = [svc["port"] for svc in self.services if _port_open(svc["port"])]
         for svc in self.services:
-            output = self._files.enter_context(tempfile.TemporaryFile())  # noqa: SIM115 - the exit stack closes it
+            output = self._files.enter_context(_temp_output())
             self.outputs.append(output)
             try:
                 proc = subprocess.Popen(
@@ -448,7 +480,7 @@ class Services:
 def run_healthcheck(root: Path, check: dict, token: str, deadline: Deadline) -> dict:
     """The visible health check as the agent left it, in its own process group."""
     timeout = deadline.left(HEALTHCHECK_TIMEOUT_S)
-    with tempfile.TemporaryFile() as output:
+    with _temp_output() as output:
         try:
             proc = subprocess.Popen(
                 shlex.split(check["command"]),

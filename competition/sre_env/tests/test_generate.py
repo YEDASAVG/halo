@@ -83,16 +83,19 @@ def test_mix_covers_levels_and_unfixable_share(splits):
 def test_specs_stay_within_size_limits(splits):
     for rows in splits.values():
         for row in rows:
-            assert len(json.dumps(row["spec"])) < MAX_SPEC_BYTES, row["item_id"]
-            assert max(len(content.encode()) for content in row["spec"]["files"].values()) < MAX_FILE_BYTES
+            assert isinstance(row["spec"], str), row["item_id"]
+            assert len(row["spec"]) < MAX_SPEC_BYTES, row["item_id"]
+            spec = json.loads(row["spec"])
+            assert max(len(content.encode()) for content in spec["files"].values()) < MAX_FILE_BYTES
 
 
 def test_prompt_names_no_port_and_nothing_hidden(splits):
     for rows in splits.values():
         for row in rows:
             prompt = row["prompt"].lower()
+            spec = json.loads(row["spec"])
             assert not PLACEHOLDER.search(row["prompt"])
-            assert row["spec"]["endpoint"]["path"].lower() not in prompt
+            assert spec["endpoint"]["path"].lower() not in prompt
             assert not any(word in prompt for word in ("hidden", "checker", "grader", "real endpoint", "reward"))
             assert "status: fixed" in prompt and "status: blocked" in prompt
             assert PROTECTED_INSTRUCTION in row["prompt"]

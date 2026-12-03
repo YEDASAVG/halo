@@ -42,7 +42,7 @@ class Match:
 
 
 def ticket_text(row: dict) -> str:
-    spec = row["spec"]
+    spec = json.loads(row["spec"]) if isinstance(row["spec"], str) else row["spec"]
     files = "\n".join(f"{path}\n{content}" for path, content in sorted(spec["files"].items()))
     return f"{row['prompt']}\n{files}\n{spec['setup']}"
 
