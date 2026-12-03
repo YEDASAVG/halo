@@ -10,7 +10,7 @@ from competition.sre_env import kinds
 from competition.sre_env.generate import SPLIT_SEEDS, generate_split, main, validate_seeds
 from competition.sre_env.kinds import registry
 from competition.sre_env.ports import PLACEHOLDER
-from competition.sre_env.wording import load_pool
+from competition.sre_env.wording import PROTECTED_INSTRUCTION, load_pool
 
 ROWS = 400
 MAX_SPEC_BYTES = 256 * 1024
@@ -95,6 +95,7 @@ def test_prompt_names_no_port_and_nothing_hidden(splits):
             assert row["spec"]["endpoint"]["path"].lower() not in prompt
             assert not any(word in prompt for word in ("hidden", "checker", "grader", "real endpoint", "reward"))
             assert "status: fixed" in prompt and "status: blocked" in prompt
+            assert PROTECTED_INSTRUCTION in row["prompt"]
 
 
 def test_cli_writes_one_row_per_ticket(tmp_path):

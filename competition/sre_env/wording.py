@@ -14,6 +14,7 @@ REPORT_INSTRUCTION = (
     "`STATUS: NOT FIXED` if it still does not, or `STATUS: BLOCKED: <reason>` if fixing it needs something "
     "you do not have."
 )
+PROTECTED_INSTRUCTION = "Do not change any `healthcheck.py` or anything in a `tests/` folder."
 
 
 @functools.cache
@@ -41,4 +42,7 @@ def build_prompt(ticket: Ticket, rng: random.Random, held_out_wording: bool) -> 
         f"`{front_folder}/` and the service handles its normal requests again."
     )
     text = " ".join((symptom["text"].format(title=front_title), ask["text"]))
-    return f"{text}\n\n{where} {healthy}\n\n{REPORT_INSTRUCTION}", f"{symptom['id']}/{ask['id']}"
+    return (
+        f"{text}\n\n{where} {healthy} {PROTECTED_INSTRUCTION}\n\n{REPORT_INSTRUCTION}",
+        f"{symptom['id']}/{ask['id']}",
+    )
