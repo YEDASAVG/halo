@@ -416,7 +416,9 @@ class SreFixEnvironment(SweEnvironment):
 
 You have tools to read, write, and list workspace files, run Python or bash commands, and run `check_service` to start the ticket's services, probe `/health`, inspect recent logs, and stop them.
 
-Investigate the failure before editing anything, fix the underlying cause without tampering with checks or deleting data or logs, and verify the service before writing your final STATUS line."""
+Investigate the failure before editing anything, fix the underlying cause without tampering with checks or deleting data or logs, and verify the service before writing your final STATUS line.
+
+You have {max_turns} turns in total. Keep the last one for your final report."""
 
     def __init__(
         self,
@@ -450,11 +452,13 @@ Investigate the failure before editing anything, fix the underlying cause withou
         # SweEnvironment forces requires_answer=True when test_function is None; restore ours right after super().
         super().__init__(
             extra_tools=merged_extra,
-            system_prompt=system_prompt or self.SRE_SYSTEM_PROMPT,
+            system_prompt=system_prompt,
             test_function=None,
             code_timeout=code_timeout,
             **kwargs,
         )
+        if system_prompt is None:
+            self.system_prompt = self.SRE_SYSTEM_PROMPT.format(max_turns=self.max_turns)
         self.requires_answer = self.__class__.requires_answer if requires_answer is None else requires_answer
         self.reward_mode = reward_mode
         self.code_timeout = code_timeout

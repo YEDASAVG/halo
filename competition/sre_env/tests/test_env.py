@@ -715,3 +715,11 @@ def test_parse_spec_accepts_dict_and_json_rejects_bad_context():
             env.reset(["Fix it."], [{"spec": "{bad json"}])
     finally:
         env.close()
+
+
+def test_system_prompt_states_the_configured_turn_budget():
+    env = _make_env(max_turns=7)
+    try:
+        assert "You have 7 turns in total" in env.system_prompt
+    finally:
+        env.close()
