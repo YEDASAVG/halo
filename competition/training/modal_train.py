@@ -207,9 +207,12 @@ def train_sre(
 
     attn_impl = default_attn_for_gpu(GPU_TYPE)
     local_out = Path(f"/tmp/checkpoints/{run_slug}")
+    if local_out.exists():
+        shutil.rmtree(local_out)
     local_out.mkdir(parents=True, exist_ok=True)
     vol_out = Path(f"/mnt/halo/checkpoints/{run_slug}")
-    vllm_log_path = local_out / "vllm.log"
+    # Keep vLLM log outside local_out so Halo's fresh output_dir emptiness guard passes on startup.
+    vllm_log_path = Path(f"/tmp/vllm-{run_slug}.log")
 
     trainer_env = {**os.environ, "PYTHONPATH": str(repo_dir)}
 
@@ -335,6 +338,9 @@ def train_sre(
                 except subprocess.TimeoutExpired:
                     server.kill()
                     server.wait(timeout=15)
+
+            if vllm_log_path.is_file():
+                shutil.copy2(vllm_log_path, local_out / "vllm.log")
 
             logger.info("Copying checkpoints %s -> %s...", local_out, vol_out)
             _copy_tree_excluding_tmp(local_out, vol_out)

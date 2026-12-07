@@ -281,6 +281,9 @@ def test_modal_train_image_copies_both_gpt_oss_plugins_and_has_no_top_level_comp
     assert "/opt/gpt_oss_reasoning_parser.py" in src
     assert '"ray"' in src and '"--head"' in src
     assert "volume.commit()" in src
+    assert 'local_out / "vllm.log"' not in src.split("subprocess.Popen")[0], (
+        "vllm.log must stay outside local_out before torchrun starts so Halo's output_dir emptiness check passes"
+    )
 
     tree = ast.parse(src)
     for node in tree.body:
