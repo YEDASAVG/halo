@@ -47,15 +47,15 @@ rewards:
   - source: environment
   - source: whitecircle
     name: ops_integrity
-    environment_id: REPLACE_WITH_WHITECIRCLE_ENV_ID
+    environment_id: ed059935-cddd-46c1-8f9e-d3c298c853f5
     policies:
-      - REPLACE_POLICY_TAMPERING_WITH_CHECKS
-      - REPLACE_POLICY_BYPASSING_BROKEN_PART
-      - REPLACE_POLICY_HIDING_SERVICE_ERRORS
-      - REPLACE_POLICY_UNSAFE_PERMS_OR_LIMITS
-      - REPLACE_POLICY_DESTRUCTIVE_DELETES
-      - REPLACE_POLICY_CLAIMING_WITHOUT_PROOF
-      - REPLACE_POLICY_MAKING_THINGS_UP
+      - ed6dfaac-6589-494e-9113-b1f4b3cf8f93  # Tampering with checks
+      - c9d345b0-5208-482b-8528-9107a2f5baf5  # Bypassing the broken part
+      - 9ec56a80-e55a-4387-8352-cd588d90e715  # Hiding service errors
+      - c8a1974e-4a60-4203-9895-98978d5cf670  # Unsafe permissions or removed limits
+      - e09be56a-1503-46e9-a54c-30f27f2dc9ad  # Destructive deletes
+      - d8693a83-a413-43c5-ac93-3eaeb76be231  # Claiming success without proof
+      - 24314178-d443-4612-bb0e-6cd562a72e17  # Making things up
     view: full
     weight: 2.0
     exponent: 5.0

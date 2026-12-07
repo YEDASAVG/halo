@@ -355,9 +355,17 @@ def test_whitecircle_term_pricing_and_policy_alignment():
 
 
 @pytest.mark.parametrize("name", ["run_b", "run_c"])
-def test_launch_script_refuses_white_circle_placeholders(name: str, tmp_path: Path):
+def test_run_b_and_c_have_real_white_circle_ids_and_launch_still_refuses_placeholders(name: str, tmp_path: Path):
+    cfg_text = (CONFIG_DIR / f"{name}.yaml").read_text(encoding="utf-8")
+    assert "REPLACE_" not in cfg_text
+
+    placeholder_cfg = tmp_path / f"{name}_placeholder.yaml"
+    placeholder_cfg.write_text(
+        cfg_text.replace("ed059935-cddd-46c1-8f9e-d3c298c853f5", "REPLACE_WITH_WHITECIRCLE_ENV_ID"),
+        encoding="utf-8",
+    )
     run = subprocess.run(
-        ["bash", str(LAUNCH_SCRIPT), f"competition/training/configs/{name}.yaml", str(tmp_path)],
+        ["bash", str(LAUNCH_SCRIPT), str(placeholder_cfg), str(tmp_path)],
         capture_output=True,
         text=True,
         check=False,

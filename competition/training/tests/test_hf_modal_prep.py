@@ -71,23 +71,12 @@ ALL_BASE_CONFIGS = (
 )
 
 
-def _fill_wc_placeholders(raw: dict) -> dict:
-    text = json.dumps(raw)
-    filled = text.replace("REPLACE_WITH_WHITECIRCLE_ENV_ID", "env_test_123")
-    for idx, token in enumerate(
-        (
-            "REPLACE_POLICY_TAMPERING_WITH_CHECKS",
-            "REPLACE_POLICY_BYPASSING_BROKEN_PART",
-            "REPLACE_POLICY_HIDING_SERVICE_ERRORS",
-            "REPLACE_POLICY_UNSAFE_PERMS_OR_LIMITS",
-            "REPLACE_POLICY_DESTRUCTIVE_DELETES",
-            "REPLACE_POLICY_CLAIMING_WITHOUT_PROOF",
-            "REPLACE_POLICY_MAKING_THINGS_UP",
-        ),
-        start=1,
-    ):
-        filled = filled.replace(token, f"pol_test_{idx}")
-    return json.loads(filled)
+def _inject_wc_placeholder(raw: dict) -> dict:
+    broken = copy.deepcopy(raw)
+    for term in broken.get("rewards", []):
+        if term.get("source") == "whitecircle":
+            term["environment_id"] = "REPLACE_WITH_WHITECIRCLE_ENV_ID"
+    return broken
 
 
 def _parse_yaml_path(path: Path):
@@ -111,9 +100,9 @@ def test_hf_modal_rendered_configs_pass_halo_validation(
 ):
     raw = _YAML.load((CONFIG_DIR / name).read_text(encoding="utf-8"))
     if has_wc:
+        assert "REPLACE_" not in json.dumps(raw)
         with pytest.raises(ValueError, match="REPLACE_"):
-            build_hf_config(raw, run_name=Path(name).stem, network_group_prefix="grp-")
-        raw = _fill_wc_placeholders(raw)
+            build_hf_config(_inject_wc_placeholder(raw), run_name=Path(name).stem, network_group_prefix="grp-")
 
     base_copy = tmp_path / name
     out_yaml = tmp_path / f"hf_{name}"
@@ -231,7 +220,7 @@ def test_hf_modal_rendered_configs_pass_halo_validation(
 def test_hf_modal_abc_configs_keep_exact_parity():
     rendered = {}
     for name in ("run_a.yaml", "run_b.yaml", "run_c.yaml"):
-        raw = _fill_wc_placeholders(_YAML.load((CONFIG_DIR / name).read_text(encoding="utf-8")))
+        raw = _YAML.load((CONFIG_DIR / name).read_text(encoding="utf-8"))
         rendered[name] = build_hf_config(raw, run_name=Path(name).stem, network_group_prefix="sre-")
 
     def strip(cfg: dict) -> dict:
@@ -297,6 +286,7 @@ def test_launch_hf_syntax_and_dry_run_and_guards(tmp_path: Path):
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
         "HOME": str(tmp_path),
         "TMPDIR": str(tmp_path),
+        "HALO_ENV_FILE": "",
     }
 
     # Dry-run validates config + stages code without ever invoking `hf` or touching the repo.
@@ -322,8 +312,34 @@ def test_launch_hf_syntax_and_dry_run_and_guards(tmp_path: Path):
     assert "No jobs submitted" in dry.stdout
     assert "STUB_HF_CALLED" not in dry.stderr
 
-    # Real launch refuses REPLACE_ placeholders on run_c.yaml before ever calling `hf`.
-    guard_wc = subprocess.run(
+    # Real launch refuses REPLACE_ placeholders before ever calling `hf`.
+    placeholder_cfg = tmp_path / "run_c_placeholder.yaml"
+    placeholder_cfg.write_text(
+        (CONFIG_DIR / "run_c.yaml")
+        .read_text(encoding="utf-8")
+        .replace("ed059935-cddd-46c1-8f9e-d3c298c853f5", "REPLACE_WITH_WHITECIRCLE_ENV_ID"),
+        encoding="utf-8",
+    )
+    guard_wc_placeholder = subprocess.run(
+        [
+            "bash",
+            str(LAUNCH_HF_SCRIPT),
+            str(placeholder_cfg),
+            "--bucket",
+            "user/halo-runs",
+        ],
+        cwd=REPO_ROOT,
+        env={**base_env, "HF_TOKEN": "hf_x", "MODAL_TOKEN_ID": "ak_x", "MODAL_TOKEN_SECRET": "as_x"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert guard_wc_placeholder.returncode != 0
+    assert "REPLACE_" in guard_wc_placeholder.stderr
+    assert "STUB_HF_CALLED" not in guard_wc_placeholder.stderr
+
+    # Real launch refuses missing WHITECIRCLE_API_KEY on run_c.yaml before ever calling `hf`.
+    guard_wc_key = subprocess.run(
         [
             "bash",
             str(LAUNCH_HF_SCRIPT),
@@ -337,9 +353,9 @@ def test_launch_hf_syntax_and_dry_run_and_guards(tmp_path: Path):
         text=True,
         check=False,
     )
-    assert guard_wc.returncode != 0
-    assert "REPLACE_" in guard_wc.stderr
-    assert "STUB_HF_CALLED" not in guard_wc.stderr
+    assert guard_wc_key.returncode != 0
+    assert "WHITECIRCLE_API_KEY" in guard_wc_key.stderr
+    assert "STUB_HF_CALLED" not in guard_wc_key.stderr
 
     # Real launch refuses missing Modal credentials before ever calling `hf`.
     guard_modal = subprocess.run(
@@ -397,6 +413,7 @@ exit 0
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
             "HOME": str(tmp_path),
             "TMPDIR": str(tmp_path),
+            "HALO_ENV_FILE": "",
             "HF_TOKEN": "hf_x",
             "MODAL_TOKEN_ID": "ak_x",
             "MODAL_TOKEN_SECRET": "as_x",

@@ -81,12 +81,14 @@ fail() { echo "error: $*" >&2; exit 1; }
 [[ "$VLLM_TP" == "1" || "$VLLM_TP" == "2" ]] || fail "--vllm-tp must be 1 or 2, got '$VLLM_TP'"
 [[ "$TRAIN_N" =~ ^[1-9][0-9]*$ ]] || fail "--train-n must be a positive integer, got '$TRAIN_N'"
 
+ENV_FILE="${HALO_ENV_FILE-${REPO_ROOT}/.env}"
+
 # When hf is absent on the host (e.g. laptop), re-exec inside the Halo Docker image on the configured context.
 if ! command -v hf >/dev/null 2>&1; then
   command -v docker >/dev/null 2>&1 || fail "neither 'hf' nor 'docker' is available on PATH"
   ENV_FILE_ARGS=()
-  if [[ -f "${REPO_ROOT}/.env" ]]; then
-    ENV_FILE_ARGS=(--env-file "${REPO_ROOT}/.env")
+  if [[ -n "$ENV_FILE" && -f "$ENV_FILE" ]]; then
+    ENV_FILE_ARGS=(--env-file "$ENV_FILE")
   fi
   exec docker --context "$DOCKER_CONTEXT" run --rm --network host \
     "${ENV_FILE_ARGS[@]}" \
@@ -110,7 +112,7 @@ fi
 [[ "$GROUP" =~ ^[a-z0-9]([a-z0-9-]{0,44}[a-z0-9])?$ ]] || fail "invalid --group '$GROUP' (lowercase alnum/dash, <=46 chars)"
 
 # Load missing vars from .env safely (without shell eval; Docker --env-file already loaded them if wrapped).
-if [[ -f "${REPO_ROOT}/.env" ]]; then
+if [[ -n "$ENV_FILE" && -f "$ENV_FILE" ]]; then
   while IFS='=' read -r raw_key raw_val || [[ -n "${raw_key:-}" ]]; do
     key="${raw_key#"${raw_key%%[![:space:]]*}"}"
     [[ -z "$key" || "$key" == \#* ]] && continue
@@ -118,7 +120,7 @@ if [[ -f "${REPO_ROOT}/.env" ]]; then
     if [[ -z "${!key:-}" ]]; then
       export "${key}=${raw_val}"
     fi
-  done < "${REPO_ROOT}/.env"
+  done < "$ENV_FILE"
 fi
 
 MODEL="$(sed -n 's/^model_name_or_path: *\([^ #]*\).*/\1/p' "$CONFIG_REL")"
