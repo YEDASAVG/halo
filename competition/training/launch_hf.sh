@@ -233,6 +233,7 @@ LOCAL_OUT="/tmp/checkpoints/${RUN_SLUG}"
 REMOTE_OUT="hf://buckets/${BUCKET}/checkpoints/${RUN_SLUG}"
 cleanup() {
   local rc=\$?
+  ray stop --force >/dev/null 2>&1 || true
   for jid in \${VLLM_JOB_IDS:-}; do
     echo "Stopping vLLM job \${jid}..." >&2
     hf jobs cancel "\${jid}" >/dev/null 2>&1 || true
@@ -248,7 +249,14 @@ trap cleanup EXIT
 mkdir -p /tmp/repo "\${LOCAL_OUT}"
 tar -xzf /repo/code.tar.gz -C /tmp/repo
 export PYTHONPATH=/tmp/repo
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+export RAY_NUM_SERVER_CALL_THREAD=2
 cd /tmp/repo
+# Start one shared Ray head so ranks do not spawn duplicate clusters and hit container thread limits.
+ray start --head --node-ip-address=127.0.0.1 --port=6379 --num-cpus=$((TRAINER_GPUS * 4 + 4)) --num-gpus=0 --include-dashboard=false --disable-usage-stats
 python -m competition.sre_env.generate --split train --n ${TRAIN_N} --seed 0 --out /tmp/sre_fix_data
 python -m competition.training.hf_config render \
   --base ${CONFIG_Q} \
@@ -274,7 +282,7 @@ for i in \$(seq 0 $((SERVERS - 1))); do
   done
   echo "vLLM server \${i} healthy." >&2
 done
-torchrun --nproc_per_node=${TRAINER_GPUS} competition/sre_env/train.py /tmp/hf_run.yaml${EXTRA_QUOTED}
+torchrun --nproc_per_node=${TRAINER_GPUS} competition/sre_env/train.py /tmp/hf_run.yaml --ray_address=127.0.0.1:6379${EXTRA_QUOTED}
 EOF
 )
 
