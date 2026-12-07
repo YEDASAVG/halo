@@ -179,7 +179,7 @@ fi
 python3 -m competition.training.modal_config render "${RENDER_FLAGS[@]}"
 
 case "$GPU_TYPE" in
-  B200) GPU_RATE="6.25" ;;
+  B200) GPU_RATE="7.50" ;;
   H200) GPU_RATE="4.54" ;;
   H100) GPU_RATE="3.95" ;;
   *) GPU_RATE="0" ;;

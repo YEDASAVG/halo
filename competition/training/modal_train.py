@@ -5,8 +5,9 @@ Adapts White Circle's dual-image Modal recipe (``whitecircle/halo#447``):
 - vLLM runtime copied into ``/opt/vllm-env`` from ``public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0`` together
   with ``/opt/vllm_patches``, ``/opt/nccl_compat``, and both GPT-OSS parser plugins.
 - GPU 0 runs ``vllm-serve`` on ``127.0.0.1:8000``; GPUs ``1..N-1`` run ``torchrun`` with one shared capped Ray head.
-- Checkpoints write to fast local NVMe (``/tmp/checkpoints/<run>``) during training, then copy to Modal Volume
-  ``halo-sre-runs`` (committed) and optionally sync to a private Hugging Face Bucket in ``finally:``.
+- Checkpoints write to fast local NVMe (``/tmp/checkpoints/<run>``) during training; a background watcher
+  copies and commits each completed ``checkpoint-N`` to Modal Volume ``halo-sre-runs`` as soon as it finishes
+  saving, and ``finally:`` persists remaining logs/checkpoints (and optionally syncs to an HF Bucket).
 
 Kept 100% self-contained at module import time (no top-level ``competition.*`` imports) so the remote Modal
 container boots cleanly before extracting the staged allowlisted repo bundle onto ``/tmp/repo``.
@@ -25,8 +26,10 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 import modal
@@ -114,21 +117,83 @@ app = modal.App("halo-sre-train")
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, version=2)
 
 
-def _copy_tree_excluding_tmp(src: Path, dst: Path) -> None:
+def _copy_tree_excluding_tmp(src: Path, dst: Path, *, skip_top_dirs: set[str] | None = None) -> None:
     """Copy local NVMe checkpoints onto the Modal Volume while skipping partial ``*.tmp*`` files."""
     if not src.exists():
         return
+    skip_top = skip_top_dirs or set()
     dst.mkdir(parents=True, exist_ok=True)
-    for item in src.rglob("*"):
+    for item in sorted(src.rglob("*")):
         if ".tmp" in item.name:
             continue
         rel = item.relative_to(src)
+        if rel.parts and rel.parts[0] in skip_top:
+            continue
         target = dst / rel
-        if item.is_dir():
-            target.mkdir(parents=True, exist_ok=True)
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, target)
+        try:
+            if item.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif item.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, target)
+        except FileNotFoundError:
+            continue
+
+
+def _checkpoint_sort_key(ckpt_dir: Path) -> tuple[int, str]:
+    suffix = ckpt_dir.name.removeprefix("checkpoint-")
+    return (int(suffix), ckpt_dir.name) if suffix.isdigit() else (sys.maxsize, ckpt_dir.name)
+
+
+def _is_complete_checkpoint(ckpt_dir: Path) -> bool:
+    """Return True only when a Hugging Face checkpoint folder has all weights and ``trainer_state.json``."""
+    try:
+        if not ckpt_dir.is_dir():
+            return False
+        if not (ckpt_dir / "trainer_state.json").is_file() or not (ckpt_dir / "config.json").is_file():
+            return False
+        for item in ckpt_dir.rglob("*"):
+            if ".tmp" in item.name:
+                return False
+        index_path = ckpt_dir / "model.safetensors.index.json"
+        if index_path.is_file():
+            weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map")
+            if not isinstance(weight_map, dict) or not weight_map:
+                return False
+            shards = set(weight_map.values())
+            return all((ckpt_dir / shard).is_file() for shard in shards)
+        return (ckpt_dir / "model.safetensors").is_file()
+    except (OSError, json.JSONDecodeError, ValueError):
+        return False
+
+
+def _sync_completed_checkpoints(
+    local_out: Path,
+    vol_out: Path,
+    synced: set[str],
+    commit_fn: Callable[[], None],
+) -> list[str]:
+    """Copy and commit any newly finished ``checkpoint-*`` folders to the Modal Volume."""
+    if not local_out.exists():
+        return []
+    newly_synced: list[str] = []
+    for ckpt_dir in sorted(local_out.glob("checkpoint-*"), key=_checkpoint_sort_key):
+        if ckpt_dir.name in synced or not _is_complete_checkpoint(ckpt_dir):
+            continue
+        dst_dir = vol_out / ckpt_dir.name
+        try:
+            logger.info("Mid-run sync: copying completed %s -> %s...", ckpt_dir.name, dst_dir)
+            _copy_tree_excluding_tmp(ckpt_dir, dst_dir)
+            if not _is_complete_checkpoint(dst_dir):
+                logger.warning("Mid-run sync: %s incomplete after copy; will retry.", ckpt_dir.name)
+                continue
+            commit_fn()
+            synced.add(ckpt_dir.name)
+            newly_synced.append(ckpt_dir.name)
+            logger.info("Mid-run sync: committed %s to Modal Volume '%s'.", ckpt_dir.name, VOLUME_NAME)
+        except Exception as exc:
+            logger.warning("Mid-run sync failed for %s (%s); will retry.", ckpt_dir.name, exc)
+    return newly_synced
 
 
 def _wait_for_vllm(server: subprocess.Popen[bytes], *, port: int, timeout_s: int, log_path: Path) -> None:
@@ -300,6 +365,14 @@ def train_sre(
     logger.info("Starting vLLM on GPU(s) %s: %s", vllm_gpu_ids, " ".join(shlex.quote(c) for c in vllm_cmd))
 
     train_rc = 1
+    synced_checkpoints: set[str] = set()
+    stop_sync = threading.Event()
+    sync_watcher: threading.Thread | None = None
+
+    def _watch_checkpoints() -> None:
+        while not stop_sync.wait(15.0):
+            _sync_completed_checkpoints(local_out, vol_out, synced_checkpoints, volume.commit)
+
     with vllm_log_path.open("wb") as vllm_log:
         server = subprocess.Popen(vllm_cmd, env=vllm_env, cwd="/", stdout=vllm_log, stderr=subprocess.STDOUT)
         try:
@@ -309,6 +382,9 @@ def train_sre(
                 volume.commit()
             except Exception as exc:
                 logger.warning("Mid-run HF cache commit skipped (%s); will commit on exit", exc)
+
+            sync_watcher = threading.Thread(target=_watch_checkpoints, name="ckpt-vol-sync", daemon=True)
+            sync_watcher.start()
 
             torchrun_cmd = [
                 "torchrun",
@@ -329,6 +405,10 @@ def train_sre(
             proc = subprocess.run(torchrun_cmd, cwd=repo_dir, env=run_env, check=False)
             train_rc = proc.returncode
         finally:
+            stop_sync.set()
+            if sync_watcher is not None:
+                sync_watcher.join(timeout=60)
+
             logger.info("Stopping Ray head and vLLM server...")
             subprocess.run(["ray", "stop", "--force"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if server.poll() is None:
@@ -342,8 +422,13 @@ def train_sre(
             if vllm_log_path.is_file():
                 shutil.copy2(vllm_log_path, local_out / "vllm.log")
 
-            logger.info("Copying checkpoints %s -> %s...", local_out, vol_out)
-            _copy_tree_excluding_tmp(local_out, vol_out)
+            logger.info(
+                "Copying remaining checkpoints/logs %s -> %s (already committed: %s)...",
+                local_out,
+                vol_out,
+                sorted(synced_checkpoints),
+            )
+            _copy_tree_excluding_tmp(local_out, vol_out, skip_top_dirs=synced_checkpoints)
             volume.commit()
             logger.info("Modal Volume '%s' committed.", VOLUME_NAME)
 

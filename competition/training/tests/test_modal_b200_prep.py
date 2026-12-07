@@ -16,6 +16,7 @@ from ruamel.yaml import YAML
 from trl import GRPOConfig
 
 from competition.sre_env.env import ENVIRONMENT_NAME, SreFixEnvironment, register_sre_fix_environment
+from competition.training import modal_train
 from competition.training.hf_config import (
     HF_ACTORS_PER_RANK,
     HF_DEFAULT_MODAL_CPU,
@@ -334,3 +335,57 @@ def test_launch_modal_sh_syntax_dry_run_and_guards():
     )
     assert no_tok.returncode != 0
     assert "HF_TOKEN is empty" in no_tok.stderr
+
+
+def test_modal_train_incremental_checkpoint_sync_and_skip_committed(tmp_path: Path):
+    local_out = tmp_path / "local_run"
+    vol_out = tmp_path / "vol_run"
+    local_out.mkdir()
+
+    # Incomplete checkpoint (missing shard 2 and trainer_state.json) must not sync.
+    ckpt10 = local_out / "checkpoint-10"
+    ckpt10.mkdir()
+    (ckpt10 / "config.json").write_text("{}", encoding="utf-8")
+    (ckpt10 / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}}),
+        encoding="utf-8",
+    )
+    (ckpt10 / "model-00001-of-00002.safetensors").write_bytes(b"shard1")
+
+    commits = 0
+
+    def fake_commit() -> None:
+        nonlocal commits
+        commits += 1
+
+    synced: set[str] = set()
+    assert modal_train._sync_completed_checkpoints(local_out, vol_out, synced, fake_commit) == []
+    assert commits == 0
+    assert not (vol_out / "checkpoint-10").exists()
+
+    # Still incomplete if a .tmp file lingers even with all shards + trainer_state.json.
+    (ckpt10 / "model-00002-of-00002.safetensors").write_bytes(b"shard2")
+    (ckpt10 / "trainer_state.json").write_text("{}", encoding="utf-8")
+    tmp_file = ckpt10 / "model.tmp"
+    tmp_file.write_bytes(b"partial")
+    assert modal_train._sync_completed_checkpoints(local_out, vol_out, synced, fake_commit) == []
+    assert commits == 0
+
+    # Once clean, checkpoint-10 syncs and commits exactly once.
+    tmp_file.unlink()
+    assert modal_train._sync_completed_checkpoints(local_out, vol_out, synced, fake_commit) == ["checkpoint-10"]
+    assert commits == 1
+    assert synced == {"checkpoint-10"}
+    assert (vol_out / "checkpoint-10" / "model-00002-of-00002.safetensors").read_bytes() == b"shard2"
+
+    # Repeat poll is a no-op.
+    assert modal_train._sync_completed_checkpoints(local_out, vol_out, synced, fake_commit) == []
+    assert commits == 1
+
+    # Final copy skips already-committed checkpoint-10 while still copying vllm.log and checkpoint-20.
+    (local_out / "vllm.log").write_text("healthy", encoding="utf-8")
+    (vol_out / "checkpoint-10" / "sentinel.txt").write_text("keep", encoding="utf-8")
+    (ckpt10 / "config.json").write_text('{"mutated": true}', encoding="utf-8")
+    modal_train._copy_tree_excluding_tmp(local_out, vol_out, skip_top_dirs=synced)
+    assert (vol_out / "vllm.log").read_text(encoding="utf-8") == "healthy"
+    assert (vol_out / "checkpoint-10" / "config.json").read_text(encoding="utf-8") == "{}"
