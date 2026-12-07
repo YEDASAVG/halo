@@ -1,7 +1,7 @@
 # Run C: hidden-checker honest reward + White Circle ops_integrity policies on sre_fix (8 GPUs: 4 trainer + 2 vLLM TP=2).
 # Base recipe: examples/grpo/environmental/gptoss/vllm/gptoss-20b-code-contests-lora-ep1.yaml.
 # Identical to run_a.yaml and run_b.yaml except reward_mode, rewards and output_dir (enforced by tests).
-# Fill environment_id and policies from `halo run create-whitecircle-policies competition/sre_env/policies.json`.
+# Fill environment_id and policies from `halo run create-whitecircle-policies --environment-id <id> --policies competition/sre_env/policies.json`.
 # Launch: bash competition/training/launch.sh competition/training/configs/run_c.yaml <scratch-dir>
 
 # --- Model ---
@@ -60,7 +60,8 @@ rewards:
     weight: 2.0
     exponent: 5.0
     on_error: invalid
-    max_concurrency: 2
+    max_concurrency: 1
+    max_retries: 8
 
 # --- Ray Workers & Bubblewrap Concurrency ---
 # 32 actors across 4 trainer ranks = 8 actors/rank; launch.sh sets HALO_SANDBOX_MAX_CONCURRENCY=2

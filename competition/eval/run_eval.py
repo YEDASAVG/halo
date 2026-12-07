@@ -2,19 +2,18 @@
 """Run the ``sre_fix`` evaluation on generated eval and fresh splits against any OpenAI-compatible endpoint.
 
 Generates tickets deterministically from seeds (no download needed), invokes Halo's ``sre_fix`` evaluation loop once
-per split and repeat with one sampling seed per repeat via ``HALO_EVAL_EXTRA_BODY``, then scores the saved trajectories
-without re-grading. Prints a summary table and writes JSON.
+per split and repeat with one native ``--seed`` per repeat, then scores the saved trajectories without re-grading.
+Prints a summary table and writes JSON.
 
     python -m competition.eval.run_eval --base_url http://127.0.0.1:8000/v1 --model openai/gpt-oss-20b
 """
 
 import argparse
-import contextlib
 import json
 import os
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,11 +35,13 @@ from competition.sre_env.generate import (
     validate_seeds,
 )
 from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD
-from halo.entrypoints.generic_env_eval import run_generic_env_eval
+from halo.entrypoints.eval_contract import DEFAULT_SPLIT
+from halo.entrypoints.generic_env_eval import DEFAULT_ID_FIELD, run_generic_env_eval
 from halo.environments.rollout_config import RANDOM_REASONING_EFFORT, VALID_REASONING_EFFORTS
 from halo.environments.sandbox.factory import BACKENDS
 from halo.inference.endpoints import DEFAULT_LOCAL_BASE_URL, resolve_local_api_key
 from halo.log import configure_cli_logging
+from scripts.environments.eval_arguments import add_eval_args
 
 EVAL_SPLITS = ("eval", "fresh")
 DEFAULT_TICKETS_PER_SPLIT = 300
@@ -50,7 +51,7 @@ DEFAULT_SANDBOX_BACKEND = "bubblewrap"
 DEFAULT_MAX_WORKERS = 32
 ALLOWED_SANDBOX_BACKENDS = tuple(name for name in BACKENDS if name != "local")
 REASONING_EFFORT_CHOICES = (*VALID_REASONING_EFFORTS, RANDOM_REASONING_EFFORT)
-HALO_EVAL_EXTRA_BODY_ENV = "HALO_EVAL_EXTRA_BODY"
+SAMPLING_SEED_MECHANISM = "halo_eval_seed"
 
 
 @dataclass(frozen=True)
@@ -129,26 +130,6 @@ def _default_output_dir() -> Path:
     return Path(tempfile.mkdtemp(prefix="sre-eval-", dir=root))
 
 
-@contextlib.contextmanager
-def _with_sampling_seed(seed: int) -> Iterator[None]:
-    """Attach ``{"seed": seed}`` to ``HALO_EVAL_EXTRA_BODY`` for one repeat and restore the prior value on exit."""
-    previous = os.environ.get(HALO_EVAL_EXTRA_BODY_ENV)
-    base = _parse_json_object(previous, flag_name=HALO_EVAL_EXTRA_BODY_ENV) if previous else {}
-    if "seed" in base:
-        raise ValueError(
-            f"{HALO_EVAL_EXTRA_BODY_ENV} already sets 'seed'; drop it and pass --sampling_seed so each repeat "
-            "gets its own seed"
-        )
-    os.environ[HALO_EVAL_EXTRA_BODY_ENV] = json.dumps({**base, "seed": seed})
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(HALO_EVAL_EXTRA_BODY_ENV, None)
-        else:
-            os.environ[HALO_EVAL_EXTRA_BODY_ENV] = previous
-
-
 def _write_tickets_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
@@ -172,6 +153,28 @@ def _build_env_kwargs(config: EvalRunConfig, sandbox_backend: str) -> dict[str, 
     return kwargs
 
 
+def _build_eval_parser() -> argparse.ArgumentParser:
+    """Parser mirroring ``scripts/environments/inference/eval_env.py`` so every Halo default stays inherited."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--env_type", default=None)
+    add_eval_args(parser)
+    parser.add_argument("--split", default=DEFAULT_SPLIT)
+    parser.add_argument("--prompt_field", default="prompt")
+    parser.add_argument("--answer_field", default=DEFAULT_ANSWER_FIELD)
+    parser.add_argument("--context_fields", nargs="*", default=[])
+    parser.add_argument("--group_by", default=None)
+    parser.add_argument("--id_field", default=DEFAULT_ID_FIELD)
+    parser.add_argument("--env_kwargs", default="{}")
+    parser.add_argument("--num_examples", type=int, default=100)
+    parser.add_argument("--num_samples", type=int, default=1)
+    parser.add_argument("--success_threshold", type=float, default=1.0)
+    parser.add_argument("--max_turns", type=int, default=None)
+    parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--max_tokens", type=int, default=None)
+    parser.add_argument("--max_workers", type=int, default=32)
+    return parser
+
+
 def _build_eval_namespace(
     config: EvalRunConfig,
     *,
@@ -180,35 +183,34 @@ def _build_eval_namespace(
     trajectory_path: Path,
     results_path: Path,
     env_kwargs: Mapping[str, Any],
+    seed: int,
 ) -> argparse.Namespace:
-    return argparse.Namespace(
-        env_type=ENVIRONMENT_NAME,
-        dataset=str(dataset_path),
-        config=None,
-        base_url=config.base_url,
-        api_key=config.api_key,
-        model=config.model,
-        training_config=config.training_config,
-        top_p=config.top_p,
-        request_timeout=config.request_timeout,
-        output_path=str(results_path),
-        save_trajectories=str(trajectory_path),
-        trajectory_dir=None,
-        split=split,
-        prompt_field="prompt",
-        answer_field=DEFAULT_ANSWER_FIELD,
-        context_fields=["spec"],
-        group_by="kind",
-        id_field="item_id",
-        env_kwargs=json.dumps(env_kwargs),
-        num_examples=0,
-        num_samples=1,
-        success_threshold=1.0,
-        max_turns=config.max_turns,
-        temperature=config.temperature,
-        max_tokens=config.max_tokens,
-        max_workers=config.max_workers,
-    )
+    # Seed defaults from Halo's own eval parser so added flags (like save_reasoning) never break this wrapper.
+    args = _build_eval_parser().parse_args([f"--dataset={dataset_path}", f"--model={config.model}"])
+    args.env_type = ENVIRONMENT_NAME
+    args.base_url = config.base_url
+    args.api_key = config.api_key
+    args.training_config = config.training_config
+    args.top_p = config.top_p
+    args.request_timeout = config.request_timeout
+    args.output_path = str(results_path)
+    args.save_trajectories = str(trajectory_path)
+    args.seed = seed
+    args.split = split
+    args.prompt_field = "prompt"
+    args.answer_field = DEFAULT_ANSWER_FIELD
+    args.context_fields = ["spec"]
+    args.group_by = "kind"
+    args.id_field = "item_id"
+    args.env_kwargs = json.dumps(env_kwargs)
+    args.num_examples = 0
+    args.num_samples = 1
+    args.success_threshold = 1.0
+    args.max_turns = config.max_turns
+    args.temperature = config.temperature
+    args.max_tokens = config.max_tokens
+    args.max_workers = config.max_workers
+    return args
 
 
 def _split_params(config: EvalRunConfig, split: str) -> tuple[int, int]:
@@ -283,9 +285,9 @@ def run_eval(
                 trajectory_path=traj_path,
                 results_path=res_path,
                 env_kwargs=env_kwargs,
+                seed=rep_seed,
             )
-            with _with_sampling_seed(rep_seed):
-                run_generic_env_eval(eval_args)
+            run_generic_env_eval(eval_args)
             repeat_scores.append(score_repeat(rows, traj_path, repeat_index=rep_idx, sampling_seed=rep_seed))
 
         summaries.append(aggregate_split(split, repeat_scores))
@@ -298,7 +300,7 @@ def run_eval(
         "reasoning_effort": config.reasoning_effort,
         "repeats": config.repeats,
         "sampling_seeds": sampling_seeds,
-        "sampling_seed_mechanism": HALO_EVAL_EXTRA_BODY_ENV,
+        "sampling_seed_mechanism": SAMPLING_SEED_MECHANISM,
         "output_dir": str(out_dir),
         "split_seeds": {split: {"n": n, "seed": seed} for split, n, seed in split_specs},
     }
@@ -379,7 +381,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--sampling_seed",
         type=int,
         default=DEFAULT_SAMPLING_SEED,
-        help="Starting sampling seed; repeat i sends seed=(sampling_seed + i) via HALO_EVAL_EXTRA_BODY.",
+        help="Starting run seed; repeat i passes --seed=(sampling_seed + i) to Halo's eval runner.",
     )
     parser.add_argument(
         "--sandbox_backend",

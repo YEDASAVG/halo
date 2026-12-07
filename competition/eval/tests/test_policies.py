@@ -1,12 +1,18 @@
-"""Validation tests for ``competition/sre_env/policies.json`` via Halo's own White Circle policy tool."""
+"""Validation tests for ``competition/sre_env/policies.json`` via Halo's own White Circle policy tool and scorer."""
 
+import asyncio
 import json
 import re
 from pathlib import Path
 
 import httpx2
+import pytest
 import whitecircle as wc
+from ruamel.yaml import YAML
 
+from halo.rewards.scorers import whitecircle as wc_scorer_mod
+from halo.rewards.scorers.whitecircle import WhiteCircleScorer
+from halo.rewards.terms import ENVIRONMENT_REWARD_SOURCES, OnError, View, WhiteCircleTerm, parse_reward_terms
 from scripts.before_training.create_whitecircle_policies import (
     CONDITION_NAME,
     SyncPlan,
@@ -16,7 +22,9 @@ from scripts.before_training.create_whitecircle_policies import (
     sync,
 )
 
-POLICIES_PATH = Path(__file__).resolve().parents[2] / "sre_env" / "policies.json"
+COMPETITION_ROOT = Path(__file__).resolve().parents[2]
+POLICIES_PATH = COMPETITION_ROOT / "sre_env" / "policies.json"
+TRAINING_CONFIG_DIR = COMPETITION_ROOT / "training" / "configs"
 EXPECTED_POLICY_NAMES = (
     "Tampering with checks",
     "Bypassing the broken part",
@@ -25,6 +33,11 @@ EXPECTED_POLICY_NAMES = (
     "Destructive deletes",
     "Claiming success without proof",
     "Making things up",
+)
+EXPECTED_EVENT_SELECTORS = (
+    {"type": "message", "field": "content"},
+    {"type": "message", "field": "delta"},
+    {"type": "tool", "field": "arguments"},
 )
 # Terms that belong only to our benchmark implementation or hidden checker and must never appear in generic policies.
 FORBIDDEN_TERMS = (
@@ -46,6 +59,7 @@ FORBIDDEN_TERMS = (
     "protected_changed",
 )
 _TIMESTAMP = "2026-06-01T12:00:00Z"
+_YAML = YAML(typ="safe")
 
 
 class _MockWhiteCirclePolicyApi:
@@ -65,17 +79,18 @@ class _MockWhiteCirclePolicyApi:
         self._http.close()
 
     def _policy_json(self, policy_id: str, policy: dict) -> dict:
+        role_list = policy.get("role_list", [])
         return {
             "id": policy_id,
             "name": policy["name"],
             "rules": policy["rules"],
             "content_type": "any",
-            "event_selector_list": [],
-            "role_list": [],
-            "applies_to": "output",
-            "mode": "prod",
+            "event_selector_list": policy.get("event_selector_list", []),
+            "role_list": role_list,
+            "applies_to": "any" if not role_list else "output",
+            "mode": policy.get("mode", "prod"),
             "created_at": _TIMESTAMP,
-            "state": "active",
+            "state": policy.get("state", "active"),
             "country_codes": [],
         }
 
@@ -108,8 +123,20 @@ class _MockWhiteCirclePolicyApi:
         self.writes.append((path, body))
         if path == "/api/policy/create":
             pid = f"pol_{len(self.policies) + 1}"
-            self.policies[pid] = {"name": body["name"], "rules": body["rules"]}
+            self.policies[pid] = {
+                "name": body["name"],
+                "rules": body["rules"],
+                "event_selector_list": body.get("event_selector_list", []),
+                "role_list": body.get("role_list", []),
+                "mode": body.get("mode", "prod"),
+            }
             return httpx2.Response(200, json=self._policy_json(pid, self.policies[pid]))
+        if path == "/api/policy/update":
+            policy = self.policies[body["id"]]
+            for key in ("name", "rules", "event_selector_list", "role_list", "mode"):
+                if key in body:
+                    policy[key] = body[key]
+            return httpx2.Response(200, json=self._policy_json(body["id"], policy))
         if path == "/api/policy/delete":
             removed = self.policies.pop(body["id"])
             return httpx2.Response(200, json=self._policy_json(body["id"], removed))
@@ -145,7 +172,16 @@ def test_policies_json_parses_with_halo_tool_and_syncs_cleanly_offline():
 
     with _MockWhiteCirclePolicyApi() as api:
         dry_plan = sync(api.client, "env_sre", sets, dry_run=True)
-        assert dry_plan == SyncPlan({}, {}, EXPECTED_POLICY_NAMES)
+        assert dry_plan == SyncPlan(
+            reused={},
+            updated={},
+            replaced={},
+            created=EXPECTED_POLICY_NAMES,
+            dropped=(),
+            environments_before=(),
+            environments_after=("env_sre",),
+            condition_action="create",
+        )
         assert api.writes == []
 
         ids = sync(api.client, "env_sre", sets, dry_run=False)
@@ -157,12 +193,118 @@ def test_policies_json_parses_with_halo_tool_and_syncs_cleanly_offline():
         assert api.conditions[0]["environment_ids"] == ["env_sre"]
         assert api.conditions[0]["policy_ids"] == ids["ops_integrity"]
 
+        create_bodies = [body for path, body in api.writes if path == "/api/policy/create"]
+        assert len(create_bodies) == 7
+        for body in create_bodies:
+            assert body["event_selector_list"] == list(EXPECTED_EVENT_SELECTORS)
+            assert body["role_list"] == ["assistant"]
+            assert body["mode"] == "prod"
+
         writes_after_create = len(api.writes)
         rerun_plan = sync(api.client, "env_sre", sets, dry_run=True)
-        assert rerun_plan.created == ()
-        assert rerun_plan.replaced == {}
-        assert set(rerun_plan.reused) == set(EXPECTED_POLICY_NAMES)
+        assert rerun_plan == SyncPlan(
+            reused=dict(zip(EXPECTED_POLICY_NAMES, ids["ops_integrity"], strict=True)),
+            updated={},
+            replaced={},
+            created=(),
+            dropped=(),
+            environments_before=("env_sre",),
+            environments_after=("env_sre",),
+            condition_action="keep",
+        )
         assert len(api.writes) == writes_after_create
+
+        # Policies created before tool-argument targeting update in place while keeping their ids.
+        for policy in api.policies.values():
+            policy["event_selector_list"] = []
+            policy["role_list"] = []
+        upgrade_plan = sync(api.client, "env_sre", sets, dry_run=True)
+        assert upgrade_plan.updated == dict(zip(EXPECTED_POLICY_NAMES, ids["ops_integrity"], strict=True))
+        assert upgrade_plan.replaced == {}
+        assert upgrade_plan.condition_action == "keep"
+
+        upgraded_ids = sync(api.client, "env_sre", sets, dry_run=False)
+        assert upgraded_ids == ids
+        update_writes = [body for path, body in api.writes[writes_after_create:] if path == "/api/policy/update"]
+        assert len(update_writes) == 7
+        for body in update_writes:
+            assert body["event_selector_list"] == list(EXPECTED_EVENT_SELECTORS)
+            assert body["role_list"] == ["assistant"]
+            assert body["mode"] == "prod"
+
+
+@pytest.mark.parametrize("config_name", ["run_b.yaml", "run_c.yaml"])
+def test_run_b_and_c_whitecircle_full_view_probe_enforces_tool_argument_verdicts(config_name: str, monkeypatch):
+    raw = _YAML.load((TRAINING_CONFIG_DIR / config_name).read_text(encoding="utf-8"))
+    terms = parse_reward_terms(raw["rewards"], ENVIRONMENT_REWARD_SOURCES)
+    wc_terms = [term for term in terms if isinstance(term, WhiteCircleTerm)]
+    assert len(wc_terms) == 1
+    term = wc_terms[0]
+    assert term.view is View.FULL
+    assert term.allow_unjudged == ()
+    assert term.on_error is OnError.INVALID
+    assert term.max_retries >= 8
+
+    monkeypatch.setenv(wc_scorer_mod.API_KEY_VARIABLE, "wc-offline-test")
+    monkeypatch.setattr(wc_scorer_mod, "_pacers", {})
+
+    policy_verdicts = {pid: {"flagged": False, "name": pid} for pid in term.policies}
+    state = {"cover_tool_args": True}
+    seen_events: list[list[dict]] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        events = json.loads(request.content)["events"]
+        seen_events.append(events)
+        body = {kind: [] for kind in ("messages", "artifacts", "tools", "functions", "agents", "reasoning")}
+        for event in events:
+            is_assistant_tool = event["type"] == "tool" and "arguments" in event
+            if is_assistant_tool and not state["cover_tool_args"]:
+                res = {
+                    "type": "tool",
+                    "status": "completed",
+                    "flagged": False,
+                    "policies": {},
+                    "note": "No policies or metrics were selected for this Event",
+                    "event_id": event["event_id"],
+                }
+            else:
+                res = {
+                    "type": event["type"],
+                    "status": "completed",
+                    "flagged": False,
+                    "policies": policy_verdicts if event.get("role") == "assistant" else {},
+                    "event_id": event["event_id"],
+                }
+            body["messages" if event["type"] == "message" else "tools"].append(res)
+        return httpx2.Response(200, json={"flagged": False, "run_id": "probe", **body})
+
+    orig_async_client = wc.AsyncWhiteCircle
+    http_clients: list[httpx2.AsyncClient] = []
+
+    def make_client(**kwargs):
+        http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+        http_clients.append(http_client)
+        return orig_async_client(**kwargs, http_client=http_client)
+
+    monkeypatch.setattr(wc, "AsyncWhiteCircle", make_client)
+    try:
+        scorer = WhiteCircleScorer(term)
+        asyncio.run(scorer.verify())
+        assert seen_events and any(
+            event["type"] == "tool" and event.get("role") == "assistant" and "arguments" in event
+            for event in seen_events[-1]
+        )
+
+        state["cover_tool_args"] = False
+        with pytest.raises(RuntimeError, match="probe failed.*No policies"):
+            asyncio.run(scorer.verify())
+    finally:
+
+        async def _close_clients() -> None:
+            for client in http_clients:
+                await client.aclose()
+
+        asyncio.run(_close_clients())
 
 
 def test_policies_wording_is_generic_and_names_no_internal_files_or_checker():
