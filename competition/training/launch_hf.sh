@@ -24,6 +24,7 @@ DOCKER_CONTEXT="${HALO_DOCKER_CONTEXT:-halo}"
 CONFIG=""
 BUCKET=""
 GROUP=""
+SERVERS_OVERRIDE=""
 VLLM_TP=1
 TIMEOUT=""
 TRAIN_N=3000
@@ -40,6 +41,7 @@ Usage:
 Options:
   --bucket <user/bucket>   Private Hugging Face Storage Bucket for checkpoints (required)
   --group <name>           HF network group name (default: sre-<run>-<timestamp>, <=46 chars)
+  --servers <1|2>          Override rollout server count (1 -> 2 train GPUs + 1 vLLM; 2 -> 4 train + 2 vLLM)
   --vllm-tp <1|2>          GPUs per vLLM job: 1 -> h200 ($5/hr), 2 -> h200x2 ($10/hr) (default: 1)
   --timeout <dur>          Hard HF Jobs timeout per job (default: 1h for smoke*, 4h otherwise)
   --train-n <N>            Deterministic train tickets generated at trainer start (default: 3000)
@@ -55,6 +57,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --bucket) BUCKET="${2:?missing value for --bucket}"; shift 2 ;;
     --group) GROUP="${2:?missing value for --group}"; shift 2 ;;
+    --servers) SERVERS_OVERRIDE="${2:?missing value for --servers}"; shift 2 ;;
     --vllm-tp) VLLM_TP="${2:?missing value for --vllm-tp}"; shift 2 ;;
     --timeout) TIMEOUT="${2:?missing value for --timeout}"; shift 2 ;;
     --train-n) TRAIN_N="${2:?missing value for --train-n}"; shift 2 ;;
@@ -125,8 +128,9 @@ fi
 
 MODEL="$(sed -n 's/^model_name_or_path: *\([^ #]*\).*/\1/p' "$CONFIG_REL")"
 [[ -n "$MODEL" ]] || fail "could not read model_name_or_path from $CONFIG_REL"
-SERVERS="$(grep -c '^ *- *url:' "$CONFIG_REL")"
-((SERVERS >= 1 && SERVERS <= 2)) || fail "$CONFIG_REL declares $SERVERS rollout servers; expected 1 or 2"
+CONFIG_SERVERS="$(grep -c '^ *- *url:' "$CONFIG_REL")"
+SERVERS="${SERVERS_OVERRIDE:-$CONFIG_SERVERS}"
+((SERVERS >= 1 && SERVERS <= CONFIG_SERVERS && SERVERS <= 2)) || fail "invalid server count '$SERVERS' for $CONFIG_REL (config declares $CONFIG_SERVERS)"
 TRAINER_GPUS=$((SERVERS * 2))
 TRAINER_FLAVOR="h200x${TRAINER_GPUS}"
 if [[ "$VLLM_TP" -eq 1 ]]; then VLLM_FLAVOR="h200"; else VLLM_FLAVOR="h200x2"; fi
@@ -158,9 +162,12 @@ cleanup_launch() {
 }
 trap cleanup_launch EXIT
 STAGE_DIR="${STAGE_ROOT}/repo"
+STAGE_BUNDLE="${STAGE_ROOT}/bundle"
+mkdir -p "$STAGE_BUNDLE"
 python -m competition.training.hf_config stage --repo-root "$REPO_ROOT" --out "$STAGE_DIR"
+tar -czf "${STAGE_BUNDLE}/code.tar.gz" -C "$STAGE_DIR" .
 
-RENDER_FLAGS=(--base "$CONFIG_REL" --out "${STAGE_ROOT}/preview.yaml" --run-name "$RUN_SLUG" --network-group-prefix "preview-" --modal-app "$MODAL_APP" --modal-image "$MODAL_IMAGE" --disable-wandb-if-unset)
+RENDER_FLAGS=(--base "$CONFIG_REL" --out "${STAGE_ROOT}/preview.yaml" --run-name "$RUN_SLUG" --network-group-prefix "preview-" --modal-app "$MODAL_APP" --modal-image "$MODAL_IMAGE" --num-servers "$SERVERS" --disable-wandb-if-unset)
 if [[ "$DRY_RUN" -eq 1 ]]; then
   RENDER_FLAGS+=(--allow-placeholders)
 fi
@@ -178,7 +185,7 @@ VLLM_COMMON_ARGS=(
   -e NCCL_P2P_LEVEL=NVL
   -e HF_HOME=/tmp/hf
   --secrets HF_TOKEN
-  -v "${STAGE_DIR}/jinja-templates:/jinja-templates:ro"
+  -v "${STAGE_DIR}/jinja-templates/gpt-oss:/jinja-templates/gpt-oss:ro"
 )
 
 VLLM_SERVE_CMD=(
@@ -212,6 +219,7 @@ fi
 
 printf -v CONFIG_Q '%q' "$CONFIG_REL"
 printf -v RUN_SLUG_Q '%q' "$RUN_SLUG"
+printf -v BUCKET_Q '%q' "$BUCKET"
 printf -v MODAL_APP_Q '%q' "$MODAL_APP"
 printf -v MODAL_IMAGE_Q '%q' "$MODAL_IMAGE"
 EXTRA_QUOTED=""
@@ -221,15 +229,26 @@ fi
 
 TRAINER_SCRIPT=$(cat <<EOF
 set -euo pipefail
+LOCAL_OUT="/tmp/checkpoints/${RUN_SLUG}"
+REMOTE_OUT="hf://buckets/${BUCKET}/checkpoints/${RUN_SLUG}"
 cleanup() {
+  local rc=\$?
   for jid in \${VLLM_JOB_IDS:-}; do
     echo "Stopping vLLM job \${jid}..." >&2
     hf jobs cancel "\${jid}" >/dev/null 2>&1 || true
   done
+  if [[ -d "\${LOCAL_OUT}" ]] && [[ -n "\$(ls -A "\${LOCAL_OUT}" 2>/dev/null || true)" ]]; then
+    echo "Syncing \${LOCAL_OUT} -> \${REMOTE_OUT}..." >&2
+    hf buckets sync "\${LOCAL_OUT}" "\${REMOTE_OUT}" --exclude "*.tmp*" >&2 || echo "warning: bucket sync failed" >&2
+    echo "Bucket sync finished." >&2
+  fi
+  exit "\${rc}"
 }
 trap cleanup EXIT
-export PYTHONPATH=/repo
-cd /repo
+mkdir -p /tmp/repo "\${LOCAL_OUT}"
+tar -xzf /repo/code.tar.gz -C /tmp/repo
+export PYTHONPATH=/tmp/repo
+cd /tmp/repo
 python -m competition.sre_env.generate --split train --n ${TRAIN_N} --seed 0 --out /tmp/sre_fix_data
 python -m competition.training.hf_config render \
   --base ${CONFIG_Q} \
@@ -237,9 +256,10 @@ python -m competition.training.hf_config render \
   --run-name ${RUN_SLUG_Q} \
   --network-group-prefix "\${HF_NETWORK_GROUP_PREFIX:-}" \
   --dataset /tmp/sre_fix_data/train.jsonl \
-  --output-dir /outputs/checkpoints/${RUN_SLUG_Q} \
+  --output-dir "\${LOCAL_OUT}" \
   --modal-app ${MODAL_APP_Q} \
   --modal-image ${MODAL_IMAGE_Q} \
+  --num-servers ${SERVERS} \
   --disable-wandb-if-unset
 for i in \$(seq 0 $((SERVERS - 1))); do
   url="http://\${HF_NETWORK_GROUP_PREFIX:-}vllm-\${i}:8000/health"
@@ -267,7 +287,7 @@ echo "Trainer       : 1 x ${TRAINER_FLAVOR} (DP=${TRAINER_GPUS})"
 echo "Total GPUs    : ${TOTAL_GPUS} x H200 (~\$${HOURLY_USD}/hr while running, hard timeout ${TIMEOUT})"
 echo "Checkpoints   : hf://buckets/${BUCKET}/checkpoints/${RUN_SLUG}"
 echo "Modal app     : ${MODAL_APP} (${MODAL_IMAGE}, $((TRAINER_GPUS * 4)) sandboxes max)"
-echo "Staged code   : ${STAGE_DIR} ($(du -sh "$STAGE_DIR" | awk '{print $1}'))"
+echo "Staged code   : ${STAGE_BUNDLE}/code.tar.gz ($(du -sh "${STAGE_BUNDLE}/code.tar.gz" | awk '{print $1}'))"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo ""
@@ -287,22 +307,32 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
+extract_job_id() {
+  local raw="$1"
+  local id
+  id="$(printf '%s\n' "$raw" | awk 'NF{last=$0} END{print last}')"
+  [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || fail "could not parse HF job ID from output: ${raw}"
+  printf '%s' "$id"
+}
+
 for ((i = 0; i < SERVERS; i++)); do
-  jid="$(hf jobs run --detach --quiet \
+  raw_out="$(hf jobs run --detach --quiet \
     --name "sre-${RUN_SLUG}-vllm-${i}" \
     --network-alias "vllm-${i}" \
     "${VLLM_COMMON_ARGS[@]}" \
     "$VLLM_IMAGE" -- "${VLLM_SERVE_CMD[@]}")"
+  jid="$(extract_job_id "$raw_out")"
   echo "Submitted vLLM job ${i}: ${jid}"
   VLLM_JOB_IDS+=("$jid")
 done
 
-TRAINER_JOB_ID="$(hf jobs run --detach --quiet \
+raw_trainer="$(hf jobs run --detach --quiet \
   --name "sre-${RUN_SLUG}-trainer" \
   --network-alias trainer \
   --flavor "$TRAINER_FLAVOR" \
   --timeout "$TIMEOUT" \
   --network-group "$GROUP" \
+  -e PYTHONUNBUFFERED=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e NCCL_DEBUG=WARN \
   -e NCCL_IB_DISABLE=1 \
@@ -315,9 +345,9 @@ TRAINER_JOB_ID="$(hf jobs run --detach --quiet \
   -e HALO_DATA_ROOT=/tmp \
   -e "VLLM_JOB_IDS=${VLLM_JOB_IDS[*]}" \
   "${TRAINER_SECRET_ARGS[@]}" \
-  -v "${STAGE_DIR}:/repo:ro" \
-  -v "hf://buckets/${BUCKET}:/outputs" \
+  -v "${STAGE_BUNDLE}:/repo:ro" \
   "$TRAIN_IMAGE" -- bash -lc "$TRAINER_SCRIPT")"
+TRAINER_JOB_ID="$(extract_job_id "$raw_trainer")"
 SUBMITTED_OK=1
 
 echo "Submitted trainer job: ${TRAINER_JOB_ID}"

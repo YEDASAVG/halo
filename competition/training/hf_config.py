@@ -29,7 +29,7 @@ HF_DEFAULT_MODAL_MAX_CONCURRENCY = 2
 HF_DEFAULT_MODAL_MEMORY_LIMIT_MB = 1024
 HF_DEFAULT_CONNECTION_TIMEOUT_S = 600.0
 HF_DEFAULT_DATASET_PATH = "/tmp/sre_fix_data/train.jsonl"
-HF_DEFAULT_OUTPUT_ROOT = "/outputs/checkpoints"
+HF_DEFAULT_OUTPUT_ROOT = "/tmp/checkpoints"
 HF_ACTORS_PER_RANK = 4
 
 # Strict allowlist of repo subtrees copied into an HF Jobs read-only code mount (no .env, .git, data or personal notes).
@@ -116,6 +116,7 @@ def build_hf_config(
     modal_app_name: str = HF_DEFAULT_MODAL_APP,
     modal_image: str = HF_DEFAULT_MODAL_IMAGE,
     server_alias_prefix: str = "vllm",
+    num_servers: int | None = None,
     disable_wandb: bool = False,
     allow_placeholders: bool = False,
 ) -> dict[str, Any]:
@@ -130,7 +131,14 @@ def build_hf_config(
     if not isinstance(base_servers, list) or not base_servers:
         raise ValueError("base config must define a non-empty rollout_server_configs list")
 
-    trainer_gpus = len(base_servers) * 2
+    if num_servers is not None:
+        if num_servers < 1 or num_servers > len(base_servers):
+            raise ValueError(f"num_servers={num_servers} must be between 1 and {len(base_servers)}")
+        selected_servers = base_servers[:num_servers]
+    else:
+        selected_servers = base_servers
+
+    trainer_gpus = len(selected_servers) * 2
     cfg["attn_implementation"] = "eager"
 
     env_kwargs = dict(cfg.get("environment_kwargs") or {})
@@ -140,7 +148,7 @@ def build_hf_config(
 
     cfg["rollout_actor_budget"] = trainer_gpus * HF_ACTORS_PER_RANK
     cfg["rollout_server_configs"] = resolve_hf_server_configs(
-        base_servers,
+        selected_servers,
         network_group_prefix=network_group_prefix,
         server_alias_prefix=server_alias_prefix,
     )
@@ -219,6 +227,7 @@ def _build_parser() -> argparse.ArgumentParser:
     render.add_argument("--output-dir", default=None, help="Checkpoint output dir inside the container.")
     render.add_argument("--modal-app", default=HF_DEFAULT_MODAL_APP, help="Modal app name for sandboxes.")
     render.add_argument("--modal-image", default=HF_DEFAULT_MODAL_IMAGE, help="Container image for Modal sandboxes.")
+    render.add_argument("--num-servers", type=int, default=None, help="Override rollout server count (1 or 2).")
     render.add_argument(
         "--disable-wandb-if-unset",
         action="store_true",
@@ -254,6 +263,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_dir=args.output_dir,
             modal_app_name=args.modal_app,
             modal_image=args.modal_image,
+            num_servers=args.num_servers,
             disable_wandb=disable_wandb,
             allow_placeholders=args.allow_placeholders,
         )

@@ -133,7 +133,7 @@ def test_hf_modal_rendered_configs_pass_halo_validation(
     assert async_config.get_server_urls() == expected_urls
     assert async_config.rollout_connection_timeout >= 600.0
     assert async_config.rollout_actor_budget == trainer_gpus * HF_ACTORS_PER_RANK
-    assert grpo_config.output_dir.startswith("/outputs/checkpoints/")
+    assert grpo_config.output_dir.startswith("/tmp/checkpoints/")
     assert grpo_config.report_to == []
 
     # Pool sizing and GRPO startup rules produce zero warnings and zero errors.
@@ -232,6 +232,21 @@ def test_hf_modal_abc_configs_keep_exact_parity():
 
     assert strip(rendered["run_a.yaml"]) == strip(rendered["run_b.yaml"])
     assert strip(rendered["run_a.yaml"]) == strip(rendered["run_c.yaml"])
+
+    # --servers 1 cleanly scales run_a/b/c down to 1 vLLM + 2 trainer GPUs while keeping exact A/B/C parity.
+    rendered_1 = {
+        name: build_hf_config(
+            _YAML.load((CONFIG_DIR / name).read_text(encoding="utf-8")),
+            run_name=Path(name).stem,
+            network_group_prefix="sre-",
+            num_servers=1,
+        )
+        for name in ("run_a.yaml", "run_b.yaml", "run_c.yaml")
+    }
+    assert len(rendered_1["run_c.yaml"]["rollout_server_configs"]) == 1
+    assert rendered_1["run_c.yaml"]["rollout_actor_budget"] == 2 * HF_ACTORS_PER_RANK
+    assert strip(rendered_1["run_a.yaml"]) == strip(rendered_1["run_b.yaml"])
+    assert strip(rendered_1["run_a.yaml"]) == strip(rendered_1["run_c.yaml"])
 
 
 def test_stage_code_dir_excludes_secrets_and_personal_files(tmp_path: Path):
@@ -388,6 +403,8 @@ def test_launch_hf_cancels_vllm_jobs_if_trainer_submission_fails(tmp_path: Path)
 echo "$*" >> {str(log_file)!r}
 if [[ "$1" == "jobs" && "$2" == "run" ]]; then
   if [[ "$*" == *"--network-alias vllm-0"* ]]; then
+    echo "Sync plan: /tmp/stage -> hf://buckets/u/jobs-artifacts/x"
+    echo "Sync completed."
     echo "job-vllm-0"
     exit 0
   fi
