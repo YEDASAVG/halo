@@ -1,4 +1,4 @@
-"""CPU tests for Hugging Face Jobs official eval launcher (``competition/eval/launch_hf_eval.sh``)."""
+"""CPU tests for single-container Hugging Face Jobs official eval launcher (``competition/eval/launch_hf_eval.sh``)."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ def _make_stub_hf(tmp_path: Path, log_file: Path) -> str:
     stub = bin_dir / "hf"
     stub.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
+        "import json, sys\n"
         f"log_path = {str(log_file)!r}\n"
         "entry = {'argv': sys.argv[1:]}\n"
         "with open(log_path, 'a', encoding='utf-8') as f:\n"
@@ -61,7 +61,6 @@ def test_launch_hf_eval_syntax_and_dry_run_splits_and_guards(tmp_path: Path):
     log_file = tmp_path / "hf_calls.jsonl"
     env = _clean_env(_make_stub_hf(tmp_path, log_file))
 
-    # Full 2-split dry-run (Hub model).
     dry = subprocess.run(
         [
             "bash",
@@ -83,11 +82,10 @@ def test_launch_hf_eval_syntax_and_dry_run_splits_and_guards(tmp_path: Path):
     assert dry.returncode == 0, dry.stderr
     assert "1800 episodes" in dry.stdout
     assert "no --training_config, full model context" in dry.stdout
-    assert "1 x h200" in dry.stdout
-    assert "1 x cpu-upgrade" in dry.stdout
+    assert "1 x h200 (TP=1, single container, ~$5.00/hr HF" in dry.stdout
     assert not log_file.exists()
 
-    # Single splits work under set -u.
+    # Single splits work cleanly under set -u.
     for split_name, expected in (("eval", "eval=10"), ("fresh", "fresh=10")):
         single = subprocess.run(
             [
@@ -123,7 +121,7 @@ def test_launch_hf_eval_syntax_and_dry_run_splits_and_guards(tmp_path: Path):
     for bad_args, err_substr in (
         (["--splits", "bogus"], "unknown split"),
         (["--splits", "eval eval"], "duplicate split"),
-        (["--vllm-flavor", "b200"], "must be h200 or h200x2"),
+        (["--flavor", "b200"], "must be h200 or h200x2"),
     ):
         res = subprocess.run(
             [
@@ -155,7 +153,7 @@ def test_launch_hf_eval_syntax_and_dry_run_splits_and_guards(tmp_path: Path):
         ("bucket:checkpoints/run-a-b200/checkpoint-40", "run-a-b200", True),
     ],
 )
-def test_launch_hf_eval_submits_judge_parity_jobs_and_strips_external_secrets(
+def test_launch_hf_eval_submits_single_container_judge_parity_job(
     tmp_path: Path, model_arg: str, served_arg: str | None, expect_bucket_mount: bool
 ):
     log_file = tmp_path / "hf_calls.jsonl"
@@ -175,70 +173,62 @@ def test_launch_hf_eval_submits_judge_parity_jobs_and_strips_external_secrets(
         model_arg,
         "--bucket",
         "Abhiraj123/halo-sre-runs",
-        "--group",
-        "sre-eval-unit-test",
     ]
     if served_arg:
         cmd.extend(["--served-name", served_arg])
 
     res = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
-    assert "Submitted vLLM job : job-stub-1" in res.stdout
-    assert "Submitted eval job : job-stub-2" in res.stdout
+    assert "Submitted HF eval job : job-stub-1" in res.stdout
 
     calls = [json.loads(line)["argv"] for line in log_file.read_text(encoding="utf-8").splitlines()]
-    assert len(calls) == 2
-    vllm_argv, eval_argv = calls
+    assert len(calls) == 1
+    job_argv = calls[0]
+    joined = " ".join(job_argv)
 
-    # vLLM job assertions: judge_eval parity, no --max-model-len, HF_TOKEN only.
-    vllm_joined = " ".join(vllm_argv)
-    assert "--flavor h200" in vllm_joined
-    assert "--network-group sre-eval-unit-test" in vllm_joined
-    assert "--network-alias vllm" in vllm_joined
-    assert "--max-model-len" not in vllm_joined
-    assert "--moe-backend triton" in vllm_joined
-    assert "--enable-prefix-caching" in vllm_joined
-    assert "--tool-parser-plugin /opt/gpt_oss_text_tool_parser.py" in vllm_joined
-    assert "--reasoning-parser-plugin /opt/gpt_oss_reasoning_parser.py" in vllm_joined
-    assert "--secrets HF_TOKEN" in vllm_joined
-    for forbidden in ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "WHITECIRCLE_API_KEY", "WANDB_API_KEY"):
-        assert forbidden not in vllm_joined
+    # Single-container assertions: 1x h200, vLLM image, no WC/W&B secrets.
+    assert "--flavor h200" in joined
+    assert "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0" in joined
+    assert "--secrets HF_TOKEN" in joined
+    assert "--secrets MODAL_TOKEN_ID" in joined
+    assert "--secrets MODAL_TOKEN_SECRET" in joined
+    assert "--secrets WHITECIRCLE_API_KEY" not in joined
+    assert "--secrets WANDB_API_KEY" not in joined
+    assert "wc-must-never-leak" not in joined
+    assert "wb-must-never-leak" not in joined
+
+    run_script = job_argv[-1]
+    assert "--max-model-len" not in run_script
+    assert "--training_config" not in run_script
+    assert "--host 127.0.0.1" in run_script
+    assert "--moe-backend triton" in run_script
+    assert "--enable-prefix-caching" in run_script
+    assert "--tool-parser-plugin /opt/gpt_oss_text_tool_parser.py" in run_script
+    assert "--reasoning-parser-plugin /opt/gpt_oss_reasoning_parser.py" in run_script
+    assert "env -u MODAL_TOKEN_ID -u MODAL_TOKEN_SECRET" in run_script
+    assert "hf buckets sync" in run_script
+    assert "hf://buckets/Abhiraj123/halo-sre-runs/evals/test-eval" in run_script
     if expect_bucket_mount:
-        assert "hf://buckets/Abhiraj123/halo-sre-runs:/mnt/bucket:ro" in vllm_joined
-        assert "vllm serve /tmp/model" in vllm_joined
+        assert "hf://buckets/Abhiraj123/halo-sre-runs:/mnt/bucket:ro" in joined
+        assert "vllm serve /tmp/model" in run_script
     else:
-        assert "vllm serve unsloth/gpt-oss-20b-BF16" in vllm_joined
-
-    # Eval client job assertions: cpu-upgrade, no --training_config, cancels vLLM in EXIT trap, strips WC/W&B.
-    eval_joined = " ".join(eval_argv)
-    assert "--flavor cpu-upgrade" in eval_joined
-    assert "--network-group sre-eval-unit-test" in eval_joined
-    assert "VLLM_JOB_ID=job-stub-1" in eval_joined
-    assert "--training_config" not in eval_joined
-    assert "--reward_mode honest" in eval_joined
-    assert "--reasoning_effort low" in eval_joined
-    assert "--sandbox_backend modal" in eval_joined
-    assert 'hf jobs cancel "${VLLM_JOB_ID}"' in eval_joined
-    assert "hf://buckets/Abhiraj123/halo-sre-runs/evals/test-eval" in eval_joined
-    assert "--secrets WHITECIRCLE_API_KEY" not in eval_joined
-    assert "--secrets WANDB_API_KEY" not in eval_joined
+        assert "vllm serve unsloth/gpt-oss-20b-BF16" in run_script
 
     # Verify the full bash-expanded run_eval CLI parses cleanly with run_eval.parse_args().
-    eval_script = eval_argv[-1]
-    run_eval_line = next(line for line in eval_script.splitlines() if "competition.eval.run_eval" in line)
+    run_eval_line = next(line for line in run_script.splitlines() if "competition.eval.run_eval" in line)
     raw_args = run_eval_line.split("competition.eval.run_eval", 1)[1]
     expanded_json = subprocess.check_output(
         [
             "bash",
             "-lc",
-            f'VLLM_HOST="grp-vllm"; LOCAL_OUT="/tmp/evals/test-eval"; '
+            f'LOCAL_OUT="/tmp/evals/test-eval"; '
             f'python3 -c "import json,sys; print(json.dumps(sys.argv[1:]))" {raw_args}',
         ],
         text=True,
     )
     expanded_argv = json.loads(expanded_json)
     cfg = parse_args(expanded_argv)
-    assert cfg.base_url == "http://grp-vllm:8000/v1"
+    assert cfg.base_url == "http://127.0.0.1:8000/v1"
     assert cfg.model == (served_arg or model_arg)
     assert list(cfg.splits) == ["eval", "fresh"]
     assert cfg.eval_n == 300

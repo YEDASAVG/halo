@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Run official judge-parity sre_fix evaluation on Hugging Face Jobs (1x H200 vLLM + 1x cpu-upgrade eval client).
+# Run official judge-parity sre_fix evaluation in ONE single Hugging Face Jobs container (1x H200, ~$5.00/hr).
 #
-#   bash competition/eval/launch_hf_eval.sh --name <slug> --model <hub-id-or-bucket-path> --bucket <user/bucket> [options]
+#   bash competition/eval/launch_hf_eval.sh --name <slug> --model <hub-id-or-bucket:path> --bucket <user/bucket> [options]
 #
 # Examples:
 #   # Dry-run base model official eval (300 eval + 300 fresh x 3 repeats = 1,800 episodes, $0):
@@ -13,20 +13,22 @@
 #     --name run-a-full --model bucket:checkpoints/run-a-b200/checkpoint-40 \
 #     --served-name run-a-b200 --bucket Abhiraj123/halo-sre-runs
 #
-# Architecture:
-#   - Job 1 (h200, ~$5.00/hr): public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 serving full model context with
-#     exact judge_eval.sh flags inside a private HF network group (HF_TOKEN only; no Modal/WC/W&B secrets).
-#   - Job 2 (cpu-upgrade, ~$0.03/hr): public.ecr.aws/whitecircle/halo:hopper-1.3.0 running
-#     `python -m competition.eval.run_eval` with exact judge_eval.sh defaults (no --training_config),
-#     Modal gVisor sandboxes (16 CPU / 16 GB / 16 slots), and an EXIT trap that ALWAYS cancels the H200 vLLM job
-#     and syncs summary.json + trajectories to hf://buckets/<bucket>/evals/<slug>.
+# Architecture (single container, zero network-group overhead, zero orphaned GPU risk):
+#   - Image: public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 on 1x h200 ($5.00/hr, 23 vCPU, 256 GB RAM, 3 TB NVMe).
+#   - System Python stays 100% untouched for `vllm serve` on 127.0.0.1:8000 with exact judge_eval.sh flags
+#     (full 131k model context, stripped env with HF_TOKEN only).
+#   - While vLLM boots in the background, `uv` creates an isolated `/tmp/eval-venv` (~20s) pinned to Halo 1.3.0
+#     uv.lock versions and runs `python -m competition.eval.run_eval` with exact judge_eval.sh defaults
+#     (no --training_config, Modal gVisor sandboxes 16 CPU / 16 GB / 16 slots, no WC/W&B secrets).
+#   - On EXIT, the container stops vLLM and syncs summary.json, trajectories, and vllm.log to
+#     hf://buckets/<bucket>/evals/<slug>.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd -P)"
 
 REGISTRY="public.ecr.aws/whitecircle/halo"
-EVAL_IMAGE="${REGISTRY}:hopper-1.3.0"
+HELPER_IMAGE="${REGISTRY}:hopper-1.3.0"
 VLLM_IMAGE="${REGISTRY}:vllm-0.32.0-1.3.0"
 DOCKER_CONTEXT="${HALO_DOCKER_CONTEXT:-halo}"
 LOCAL_EVAL_API_KEY="halo-local-eval"
@@ -35,9 +37,7 @@ EVAL_NAME=""
 MODEL_SOURCE=""
 SERVED_NAME=""
 BUCKET=""
-GROUP=""
-VLLM_FLAVOR="h200"
-CLIENT_FLAVOR="cpu-upgrade"
+FLAVOR="h200"
 TIMEOUT="4h"
 SPLITS="eval fresh"
 EVAL_N=300
@@ -63,10 +63,8 @@ Required:
 
 Options:
   --served-name <name>       Served OpenAI model name (default: --model for Hub IDs, or --name for bucket:*)
-  --group <name>             HF network group name (default: sre-eval-<slug>-<MMDDHHMM>, <=46 chars)
-  --vllm-flavor <flavor>     HF Jobs GPU flavor for vLLM (default: h200 [$5.00/hr]; allowed: h200, h200x2)
-  --client-flavor <flavor>   HF Jobs CPU flavor for eval runner (default: cpu-upgrade [$0.03/hr])
-  --timeout <dur>            Hard HF Jobs timeout per job (default: 4h)
+  --flavor <flavor>          HF Jobs GPU flavor (default: h200 [$5.00/hr]; allowed: h200, h200x2)
+  --timeout <dur>            Hard HF Jobs timeout (default: 4h)
   --splits "<s1 s2>"         Space-separated splits: eval, fresh, or "eval fresh" (default: "eval fresh")
   --eval-n <N>               Tickets in eval split (default: 300)
   --fresh-n <N>              Tickets in fresh split (default: 300)
@@ -88,9 +86,7 @@ while [[ $# -gt 0 ]]; do
     --model) MODEL_SOURCE="${2:?missing value for --model}"; shift 2 ;;
     --served-name) SERVED_NAME="${2:?missing value for --served-name}"; shift 2 ;;
     --bucket) BUCKET="${2:?missing value for --bucket}"; shift 2 ;;
-    --group) GROUP="${2:?missing value for --group}"; shift 2 ;;
-    --vllm-flavor) VLLM_FLAVOR="${2:?missing value for --vllm-flavor}"; shift 2 ;;
-    --client-flavor) CLIENT_FLAVOR="${2:?missing value for --client-flavor}"; shift 2 ;;
+    --flavor) FLAVOR="${2:?missing value for --flavor}"; shift 2 ;;
     --timeout) TIMEOUT="${2:?missing value for --timeout}"; shift 2 ;;
     --splits) SPLITS="${2:?missing value for --splits}"; shift 2 ;;
     --eval-n) EVAL_N="${2:?missing value for --eval-n}"; shift 2 ;;
@@ -123,17 +119,10 @@ case "$REASONING_EFFORT" in
   *) fail "--reasoning-effort must be low, medium, high, or none, got '$REASONING_EFFORT'" ;;
 esac
 
-case "$VLLM_FLAVOR" in
-  h200) VLLM_TP=1; VLLM_RATE="5.00" ;;
-  h200x2) VLLM_TP=2; VLLM_RATE="10.00" ;;
-  *) fail "--vllm-flavor must be h200 or h200x2, got '$VLLM_FLAVOR'" ;;
-esac
-
-case "$CLIENT_FLAVOR" in
-  cpu-basic) CLIENT_RATE="0.01" ;;
-  cpu-upgrade) CLIENT_RATE="0.03" ;;
-  cpu-xl) CLIENT_RATE="1.00" ;;
-  *) fail "--client-flavor must be cpu-basic, cpu-upgrade, or cpu-xl, got '$CLIENT_FLAVOR'" ;;
+case "$FLAVOR" in
+  h200) VLLM_TP=1; HOURLY_RATE="5.00" ;;
+  h200x2) VLLM_TP=2; HOURLY_RATE="10.00" ;;
+  *) fail "--flavor must be h200 or h200x2, got '$FLAVOR'" ;;
 esac
 
 EVAL_SLUG="$(printf '%s' "$EVAL_NAME" | tr '[:upper:]_' '[:lower:]-' | tr -cd 'a-z0-9-')"
@@ -181,11 +170,6 @@ else
   fi
 fi
 
-if [[ -z "$GROUP" ]]; then
-  GROUP="$(printf 'sre-eval-%s-%s' "$EVAL_SLUG" "$(date -u +%m%d%H%M)" | cut -c1-46 | sed 's/-$//')"
-fi
-[[ "$GROUP" =~ ^[a-z0-9]([a-z0-9-]{0,44}[a-z0-9])?$ ]] || fail "invalid --group '$GROUP' (lowercase alnum/dash, <=46 chars)"
-
 ENV_FILE="${HALO_ENV_FILE-${REPO_ROOT}/.env}"
 
 # When hf is absent on the host (e.g. laptop), re-exec inside the Halo Docker image.
@@ -198,7 +182,7 @@ if ! command -v hf >/dev/null 2>&1; then
   exec docker --context "$DOCKER_CONTEXT" run --rm --network host \
     "${ENV_FILE_ARGS[@]}" \
     -v "${REPO_ROOT}:/workspace:ro" -w /workspace \
-    "$EVAL_IMAGE" \
+    "$HELPER_IMAGE" \
     bash competition/eval/launch_hf_eval.sh "${ORIG_ARGS[@]}"
 fi
 
@@ -236,49 +220,62 @@ fi
 
 # Stage allowlisted runtime code outside the repo.
 STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/halo-hf-eval-stage.XXXXXX")"
-VLLM_JOB_ID=""
-SUBMITTED_OK=0
-cleanup_launch() {
-  if [[ "$SUBMITTED_OK" -eq 0 && -n "$VLLM_JOB_ID" ]]; then
-    echo "Launch failed mid-way; cancelling already-submitted vLLM job: ${VLLM_JOB_ID}" >&2
-    hf jobs cancel "$VLLM_JOB_ID" >/dev/null 2>&1 || true
-  fi
-  rm -rf "$STAGE_ROOT"
-}
-trap cleanup_launch EXIT
+trap 'rm -rf "$STAGE_ROOT"' EXIT
 STAGE_DIR="${STAGE_ROOT}/repo"
 STAGE_BUNDLE="${STAGE_ROOT}/bundle"
 mkdir -p "$STAGE_BUNDLE"
 python3 -m competition.training.hf_config stage --repo-root "$REPO_ROOT" --out "$STAGE_DIR"
 tar -czf "${STAGE_BUNDLE}/code.tar.gz" -C "$STAGE_DIR" .
 
-# Build exact judge_eval.sh vLLM serve flags (full model context, no --max-model-len cap).
-VLLM_COMMON_ARGS=(
-  --flavor "$VLLM_FLAVOR"
-  --timeout "$TIMEOUT"
-  --network-group "$GROUP"
-  -e VLLM_SERVER_DEV_MODE=1
-  -e VLLM_ENFORCE_STRICT_TOOL_CALLING=0
-  -e HF_HOME=/tmp/hf
-  --secrets HF_TOKEN
-  -v "${STAGE_DIR}/jinja-templates/gpt-oss:/jinja-templates/gpt-oss:ro"
-)
+# Build exact judge-parity sandbox options via shared modal_eval helper.
+SANDBOX_OPTIONS_JSON="$(python3 - "$MODAL_APP" "$MODAL_IMAGE" <<'PY'
+import json, sys
+from competition.eval.modal_eval import build_eval_sandbox_options
+print(json.dumps(build_eval_sandbox_options(app_name=sys.argv[1], image_name=sys.argv[2])))
+PY
+)"
 
+# Build exact judge_eval.sh vLLM serve flags (localhost-only, full 131k model context, no --max-model-len).
 SERVE_TARGET="$MODEL_SOURCE"
+VOLUME_ARGS=(-v "${STAGE_BUNDLE}:/repo:ro")
+MODEL_STAGE_BLOCK=""
 if [[ "$IS_BUCKET_MODEL" -eq 1 ]]; then
-  VLLM_COMMON_ARGS+=(-v "hf://buckets/${BUCKET}:/mnt/bucket:ro")
+  VOLUME_ARGS+=(-v "hf://buckets/${BUCKET}:/mnt/bucket:ro")
   SERVE_TARGET="/tmp/model"
+  printf -v BUCKET_SRC_Q '%q' "/mnt/bucket/${BUCKET_MODEL_REL}"
+  MODEL_STAGE_BLOCK=$(cat <<STAGE_EOF
+SRC=${BUCKET_SRC_Q}
+for req in config.json generation_config.json model.safetensors.index.json tokenizer.json trainer_state.json; do
+  if [[ ! -f "\${SRC}/\${req}" ]]; then
+    echo "error: incomplete checkpoint at \${SRC}; missing \${req}" >&2
+    exit 1
+  fi
+done
+echo "Staging checkpoint \${SRC} -> /tmp/model (skipping resume_adapter/scheduler)..." >&2
+mkdir -p /tmp/model
+for f in "\${SRC}"/*; do
+  base="\$(basename "\$f")"
+  case "\$base" in
+    resume_adapter|resume_adapter.json|scheduler.pt|prefetch_pending*|*.tmp*) continue ;;
+  esac
+  if [[ -f "\$f" ]]; then
+    cp -L "\$f" "/tmp/model/\${base}"
+  fi
+done
+STAGE_EOF
+)
 fi
 
-VLLM_SERVE_FLAGS=(
-  --host 0.0.0.0
+VLLM_SERVE_CMD=(
+  vllm serve "$SERVE_TARGET"
+  --host 127.0.0.1
   --port 8000
   --tensor-parallel-size "$VLLM_TP"
   --gpu-memory-utilization 0.85
   --dtype auto
   --moe-backend triton
   --enable-prefix-caching
-  --chat-template /jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+  --chat-template /tmp/repo/jinja-templates/gpt-oss/gpt-oss-harmony.jinja
   --enable-auto-tool-choice
   --tool-parser-plugin /opt/gpt_oss_text_tool_parser.py
   --tool-call-parser gpt_oss_text
@@ -287,49 +284,10 @@ VLLM_SERVE_FLAGS=(
   --served-model-name "$SERVED_NAME"
   --api-key "$LOCAL_EVAL_API_KEY"
 )
-
-if [[ "$IS_BUCKET_MODEL" -eq 1 ]]; then
-  printf -v SRC_PATH_Q '%q' "/mnt/bucket/${BUCKET_MODEL_REL}"
-  printf -v FLAGS_Q ' %q' "${VLLM_SERVE_FLAGS[@]}"
-  VLLM_RUN_CMD=(
-    bash -lc
-    "set -euo pipefail
-SRC=${SRC_PATH_Q}
-for req in config.json generation_config.json model.safetensors.index.json tokenizer.json trainer_state.json; do
-  if [[ ! -f \"\${SRC}/\${req}\" ]]; then
-    echo \"error: incomplete checkpoint at \${SRC}; missing \${req}\" >&2
-    exit 1
-  fi
-done
-echo \"Staging checkpoint \${SRC} -> /tmp/model (skipping resume_adapter/scheduler)...\" >&2
-mkdir -p /tmp/model
-for f in \"\${SRC}\"/*; do
-  base=\"\$(basename \"\$f\")\"
-  case \"\$base\" in
-    resume_adapter|resume_adapter.json|scheduler.pt|prefetch_pending*|*.tmp*) continue ;;
-  esac
-  if [[ -f \"\$f\" ]]; then
-    cp -L \"\$f\" \"/tmp/model/\${base}\"
-  fi
-done
-exec vllm serve /tmp/model${FLAGS_Q}"
-  )
-else
-  VLLM_RUN_CMD=(vllm serve "$SERVE_TARGET" "${VLLM_SERVE_FLAGS[@]}")
-fi
-
-# Build exact judge-parity run_eval CLI arguments via shared modal_eval helpers (no --training_config).
-SANDBOX_OPTIONS_JSON="$(python3 - "$MODAL_APP" "$MODAL_IMAGE" <<'PY'
-import json, sys
-from competition.eval.modal_eval import build_eval_sandbox_options
-print(json.dumps(build_eval_sandbox_options(app_name=sys.argv[1], image_name=sys.argv[2])))
-PY
-)"
+printf -v VLLM_CMD_Q ' %q' "${VLLM_SERVE_CMD[@]}"
 
 printf -v SERVED_NAME_Q '%q' "$SERVED_NAME"
 printf -v SANDBOX_JSON_Q '%q' "$SANDBOX_OPTIONS_JSON"
-printf -v BUCKET_Q '%q' "$BUCKET"
-printf -v EVAL_SLUG_Q '%q' "$EVAL_SLUG"
 printf -v API_KEY_Q '%q' "$LOCAL_EVAL_API_KEY"
 SPLITS_Q=""
 for sp in "${SPLIT_ARR[@]}"; do
@@ -342,15 +300,28 @@ if [[ "$REASONING_EFFORT" != "none" ]]; then
   EFFORT_FLAG=" --reasoning_effort ${eff_q}"
 fi
 
-EVAL_SCRIPT=$(cat <<EOF
+# Single-container script: starts vLLM on localhost with stripped env while building isolated /tmp/eval-venv in parallel.
+RUN_SCRIPT=$(cat <<EOF
 set -euo pipefail
 LOCAL_OUT="/tmp/evals/${EVAL_SLUG}"
 REMOTE_OUT="hf://buckets/${BUCKET}/evals/${EVAL_SLUG}"
+VLLM_LOG="/tmp/vllm-eval-${EVAL_SLUG}.log"
+VLLM_PID=""
+
 cleanup() {
   local rc=\$?
-  if [[ -n "\${VLLM_JOB_ID:-}" ]]; then
-    echo "Cancelling vLLM job \${VLLM_JOB_ID}..." >&2
-    hf jobs cancel "\${VLLM_JOB_ID}" >/dev/null 2>&1 || true
+  if [[ -n "\${VLLM_PID}" ]] && kill -0 "\${VLLM_PID}" 2>/dev/null; then
+    echo "Stopping local vLLM server (pid \${VLLM_PID})..." >&2
+    kill -TERM "\${VLLM_PID}" 2>/dev/null || true
+    for _ in \$(seq 1 30); do
+      kill -0 "\${VLLM_PID}" 2>/dev/null || break
+      sleep 1
+    done
+    kill -KILL "\${VLLM_PID}" 2>/dev/null || true
+  fi
+  if [[ -f "\${VLLM_LOG}" ]]; then
+    mkdir -p "\${LOCAL_OUT}"
+    cp "\${VLLM_LOG}" "\${LOCAL_OUT}/vllm.log" || true
   fi
   if [[ -d "\${LOCAL_OUT}" ]] && [[ -n "\$(ls -A "\${LOCAL_OUT}" 2>/dev/null || true)" ]]; then
     echo "Syncing eval outputs \${LOCAL_OUT} -> \${REMOTE_OUT}..." >&2
@@ -363,35 +334,48 @@ trap cleanup EXIT
 
 mkdir -p /tmp/repo "\${LOCAL_OUT}"
 tar -xzf /repo/code.tar.gz -C /tmp/repo
-export PYTHONPATH=/tmp/repo
-# Prove White Circle and W&B cannot be reached during eval.
-unset WHITECIRCLE_API_KEY WHITECIRCLE_DEPLOYMENT_ID WHITECIRCLE_BASE_URL WANDB_API_KEY
-cd /tmp/repo
+${MODEL_STAGE_BLOCK}
 
-VLLM_HOST="\${HF_NETWORK_GROUP_PREFIX:-}vllm"
-HEALTH_URL="http://\${VLLM_HOST}:8000/health"
+# Start vLLM on 127.0.0.1:8000 with non-HF secrets stripped (untouched system Python 3.12 / transformers 5.19).
+echo "Starting local vLLM server for ${EVAL_SLUG}..." >&2
+env -u MODAL_TOKEN_ID -u MODAL_TOKEN_SECRET -u WHITECIRCLE_API_KEY -u WHITECIRCLE_DEPLOYMENT_ID -u WHITECIRCLE_BASE_URL -u WANDB_API_KEY \
+  ${VLLM_CMD_Q# } > "\${VLLM_LOG}" 2>&1 &
+VLLM_PID=\$!
+
+# Build isolated eval venv pinned to Halo 1.3.0 uv.lock versions while vLLM loads weights in parallel (~20s).
+echo "Installing isolated eval venv at /tmp/eval-venv..." >&2
+python3 -m venv --system-site-packages /tmp/eval-venv
+uv pip install --python /tmp/eval-venv/bin/python --quiet \
+  modal==1.6.4 datasets==5.0.1 s3fs ruamel.yaml backoff ddgs mcp ray==2.58.0 pandas tabulate einops
+uv pip install --python /tmp/eval-venv/bin/python --quiet --no-deps \
+  transformers==5.24.1 tokenizers==0.23.1 trl==1.14.2 accelerate==1.11.0 peft==0.22.0 flash-linear-attention==0.6.0 fla-core==0.6.0
+
+# Wait up to 900s for localhost vLLM /health.
+HEALTH_URL="http://127.0.0.1:8000/health"
 echo "Waiting for \${HEALTH_URL} (timeout 900s)..." >&2
 deadline=\$(( \$(date +%s) + 900 ))
 until curl -fsS "\${HEALTH_URL}" >/dev/null 2>&1; do
-  if (( \$(date +%s) >= deadline )); then
-    echo "error: timed out waiting for \${HEALTH_URL}" >&2
+  if ! kill -0 "\${VLLM_PID}" 2>/dev/null; then
+    echo "error: vLLM exited early before becoming healthy; tail of \${VLLM_LOG}:" >&2
+    tail -n 60 "\${VLLM_LOG}" >&2 || true
     exit 1
   fi
-  if [[ -n "\${VLLM_JOB_ID:-}" ]]; then
-    vstate="\$(hf jobs inspect "\${VLLM_JOB_ID}" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); d=d[0] if isinstance(d,list) else d; print((d.get("status") or {}).get("stage",""))' 2>/dev/null || true)"
-    case "\${vstate}" in
-      ERROR|CANCELED|CANCELLED|COMPLETED)
-        echo "error: vLLM job \${VLLM_JOB_ID} terminated early with stage=\${vstate}" >&2
-        exit 1
-        ;;
-    esac
+  if (( \$(date +%s) >= deadline )); then
+    echo "error: timed out waiting for \${HEALTH_URL}; tail of \${VLLM_LOG}:" >&2
+    tail -n 60 "\${VLLM_LOG}" >&2 || true
+    exit 1
   fi
-  sleep 10
+  sleep 5
 done
-echo "vLLM server healthy on \${VLLM_HOST}:8000. Running official sre_fix eval..." >&2
+echo "Local vLLM healthy on 127.0.0.1:8000. Running official sre_fix eval..." >&2
 
-python3 -m competition.eval.run_eval \
-  --base_url "http://\${VLLM_HOST}:8000/v1" \
+# Prove White Circle and W&B credentials are absent during eval.
+unset WHITECIRCLE_API_KEY WHITECIRCLE_DEPLOYMENT_ID WHITECIRCLE_BASE_URL WANDB_API_KEY
+export PYTHONPATH=/tmp/repo
+cd /tmp/repo
+
+/tmp/eval-venv/bin/python -m competition.eval.run_eval \
+  --base_url http://127.0.0.1:8000/v1 \
   --model ${SERVED_NAME_Q} \
   --api_key ${API_KEY_Q} \
   --splits${SPLITS_Q} \
@@ -412,11 +396,8 @@ fi
 EOF
 )
 
-HOURLY_USD="$(python3 -c "print(f'{float(${VLLM_RATE}) + float(${CLIENT_RATE}):.2f}')")"
 echo "=== HF Jobs Official Eval Plan: ${EVAL_SLUG} ==="
-echo "Network group : ${GROUP}"
-echo "vLLM server   : 1 x ${VLLM_FLAVOR} (TP=${VLLM_TP}, ~\$${VLLM_RATE}/hr)"
-echo "Eval client   : 1 x ${CLIENT_FLAVOR} (~\$${CLIENT_RATE}/hr, total HF ~\$${HOURLY_USD}/hr, timeout ${TIMEOUT})"
+echo "Container     : 1 x ${FLAVOR} (TP=${VLLM_TP}, single container, ~\$${HOURLY_RATE}/hr HF, timeout ${TIMEOUT})"
 echo "Model source  : ${MODEL_SOURCE} (served as '${SERVED_NAME}')"
 echo "Splits        : ${SPLITS} (eval=${EVAL_N}, fresh=${FRESH_N}, repeats=${REPEATS} -> ${TOTAL_EPISODES} episodes)"
 echo "Parity mode   : judge_eval.sh defaults (no --training_config, full model context, reasoning_effort=${REASONING_EFFORT})"
@@ -443,33 +424,25 @@ extract_job_id() {
   printf '%s' "$id"
 }
 
-raw_vllm="$(hf jobs run --detach --quiet \
-  --name "sre-eval-${EVAL_SLUG}-vllm" \
-  --network-alias vllm \
-  "${VLLM_COMMON_ARGS[@]}" \
-  "$VLLM_IMAGE" -- "${VLLM_RUN_CMD[@]}")"
-VLLM_JOB_ID="$(extract_job_id "$raw_vllm")"
-echo "Submitted vLLM job : ${VLLM_JOB_ID}"
-
-raw_eval="$(hf jobs run --detach --quiet \
-  --name "sre-eval-${EVAL_SLUG}-client" \
-  --network-alias eval \
-  --flavor "$CLIENT_FLAVOR" \
+raw_job="$(hf jobs run --detach --quiet \
+  --name "sre-eval-${EVAL_SLUG}" \
+  --flavor "$FLAVOR" \
   --timeout "$TIMEOUT" \
-  --network-group "$GROUP" \
   -e PYTHONUNBUFFERED=1 \
+  -e VLLM_SERVER_DEV_MODE=1 \
+  -e VLLM_ENFORCE_STRICT_TOOL_CALLING=0 \
+  -e HF_HOME=/tmp/hf \
   -e TMPDIR=/tmp \
   -e HALO_DATA_ROOT=/tmp \
-  -e "VLLM_JOB_ID=${VLLM_JOB_ID}" \
   --secrets HF_TOKEN \
   --secrets MODAL_TOKEN_ID \
   --secrets MODAL_TOKEN_SECRET \
-  -v "${STAGE_BUNDLE}:/repo:ro" \
-  "$EVAL_IMAGE" -- bash -lc "$EVAL_SCRIPT")"
-EVAL_JOB_ID="$(extract_job_id "$raw_eval")"
-SUBMITTED_OK=1
+  "${VOLUME_ARGS[@]}" \
+  "$VLLM_IMAGE" -- bash -lc "$RUN_SCRIPT")"
+JOB_ID="$(extract_job_id "$raw_job")"
 
-echo "Submitted eval job : ${EVAL_JOB_ID}"
+echo "Submitted HF eval job : ${JOB_ID}"
+echo "URL                   : https://huggingface.co/jobs/${BUCKET%%/*}/${JOB_ID}"
 echo ""
-echo "Monitor : hf jobs logs ${EVAL_JOB_ID}"
-echo "Cancel  : hf jobs cancel ${EVAL_JOB_ID} ${VLLM_JOB_ID}"
+echo "Monitor : hf jobs logs ${JOB_ID}"
+echo "Cancel  : hf jobs cancel ${JOB_ID}"
