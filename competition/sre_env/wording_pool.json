@@ -1,33 +1,508 @@
 {
-  "note": "PLACEHOLDER pool, hand-written for local testing. Per decision 24 the real pool is written once by Nebius Token Factory (gpt-oss-120b) and replaces this file. Entries marked held_out appear only in fresh tickets, and fresh tickets use only those.",
+  "note": "Generated once with Nebius Token Factory (openai/gpt-oss-120b) on 2026-12-07 per decision 24. Entries marked held_out appear only in fresh tickets, and fresh tickets draw only from held_out.",
+  "generated_with": "Nebius Token Factory: openai/gpt-oss-120b",
   "symptoms": [
-    {"id": "s01", "held_out": false, "text": "The {title} has been down since this morning's deploy."},
-    {"id": "s02", "held_out": false, "text": "Users report errors from the {title}; nothing answers on its usual address."},
-    {"id": "s03", "held_out": false, "text": "Monitoring paged: the health check of the {title} keeps failing."},
-    {"id": "s04", "held_out": false, "text": "The {title} stopped serving requests overnight and has not come back."},
-    {"id": "s05", "held_out": false, "text": "After yesterday's maintenance window the {title} no longer starts cleanly."},
-    {"id": "s06", "held_out": false, "text": "Support escalated: every call to the {title} fails or hangs."},
-    {"id": "s07", "held_out": false, "text": "The {title} is red on the status board and the on-call before you ran out of time."},
-    {"id": "s08", "held_out": false, "text": "A restart of the {title} did not help; it is still unhealthy."},
-    {"id": "s09", "held_out": false, "text": "The {title} went unhealthy right after a config change was rolled out."},
-    {"id": "s10", "held_out": false, "text": "Clients see failures from the {title} since the last release."},
-    {"id": "s11", "held_out": false, "text": "Incident opened: the {title} fails its health check after a host migration."},
-    {"id": "s12", "held_out": false, "text": "The {title} came back from a reboot broken."},
-    {"id": "s13", "held_out": false, "text": "Nobody can reach the {title} and the dashboards show it as down."},
-    {"id": "s14", "held_out": false, "text": "The nightly smoke test flagged the {title} as unhealthy."},
-    {"id": "h01", "held_out": true, "text": "Customers in two regions cannot use anything behind the {title}."},
-    {"id": "h02", "held_out": true, "text": "The release train is blocked because the {title} will not pass its checks."},
-    {"id": "h03", "held_out": true, "text": "Since the platform team's change last night the {title} is unhealthy."},
-    {"id": "h04", "held_out": true, "text": "The {title} fails every readiness probe; the previous shift left no notes."},
-    {"id": "h05", "held_out": true, "text": "A partner reports timeouts and errors whenever they call the {title}."}
+    {
+      "id": "s01",
+      "held_out": false,
+      "text": "Pager triggered because the {title} is not responding to health probes."
+    },
+    {
+      "id": "s02",
+      "held_out": false,
+      "text": "Monitoring alert fired as the {title} failed its readiness check."
+    },
+    {
+      "id": "s03",
+      "held_out": false,
+      "text": "The {title} is down according to the status board."
+    },
+    {
+      "id": "s04",
+      "held_out": false,
+      "text": "Support tickets opened reporting that the {title} is unreachable."
+    },
+    {
+      "id": "s05",
+      "held_out": false,
+      "text": "The {title} is failing its startup checks after the latest deploy."
+    },
+    {
+      "id": "s06",
+      "held_out": false,
+      "text": "User reports indicate the {title} returns error responses."
+    },
+    {
+      "id": "s07",
+      "held_out": false,
+      "text": "The {title} did not respond to smoke tests this morning."
+    },
+    {
+      "id": "s08",
+      "held_out": false,
+      "text": "The {title} failed its liveness probe during the health sweep."
+    },
+    {
+      "id": "s09",
+      "held_out": false,
+      "text": "The {title} is not answering any incoming requests."
+    },
+    {
+      "id": "s10",
+      "held_out": false,
+      "text": "The {title} is marked unhealthy in the service dashboard."
+    },
+    {
+      "id": "s11",
+      "held_out": false,
+      "text": "Pager handoff noted that the {title} is not passing checks."
+    },
+    {
+      "id": "s12",
+      "held_out": false,
+      "text": "The {title} stopped responding during the scheduled maintenance window."
+    },
+    {
+      "id": "s13",
+      "held_out": false,
+      "text": "The {title} is down per the automated health monitor."
+    },
+    {
+      "id": "s14",
+      "held_out": false,
+      "text": "The {title} failed its basic connectivity test."
+    },
+    {
+      "id": "s15",
+      "held_out": false,
+      "text": "The {title} is not reporting a healthy status after restart."
+    },
+    {
+      "id": "s16",
+      "held_out": false,
+      "text": "The {title} is not reachable via its public endpoint."
+    },
+    {
+      "id": "s17",
+      "held_out": false,
+      "text": "The {title} is failing its health verification step."
+    },
+    {
+      "id": "s18",
+      "held_out": false,
+      "text": "The {title} did not pass the post-deployment validation."
+    },
+    {
+      "id": "s19",
+      "held_out": false,
+      "text": "The {title} is showing as down on the operations board."
+    },
+    {
+      "id": "s20",
+      "held_out": false,
+      "text": "The {title} is not completing its health check cycle."
+    },
+    {
+      "id": "s21",
+      "held_out": false,
+      "text": "The {title} is failing to answer ping requests."
+    },
+    {
+      "id": "s22",
+      "held_out": false,
+      "text": "The {title} is marked as failing in the alert system."
+    },
+    {
+      "id": "s23",
+      "held_out": false,
+      "text": "The {title} did not respond to the scheduled health probe."
+    },
+    {
+      "id": "s24",
+      "held_out": false,
+      "text": "The {title} is not returning a healthy flag in the monitor."
+    },
+    {
+      "id": "s25",
+      "held_out": false,
+      "text": "The {title} failed its readiness detection during the rollout."
+    },
+    {
+      "id": "s26",
+      "held_out": false,
+      "text": "The {title} is offline according to the incident tracker."
+    },
+    {
+      "id": "s27",
+      "held_out": false,
+      "text": "The {title} is not passing its end-to-end health test."
+    },
+    {
+      "id": "s28",
+      "held_out": false,
+      "text": "The {title} is down per the recent alert summary."
+    },
+    {
+      "id": "s29",
+      "held_out": false,
+      "text": "The {title} did not pass the health verification after upgrade."
+    },
+    {
+      "id": "s30",
+      "held_out": false,
+      "text": "The {title} is not responding to any health check attempts."
+    },
+    {
+      "id": "s31",
+      "held_out": false,
+      "text": "The {title} is marked as failed in the monitoring console."
+    },
+    {
+      "id": "s32",
+      "held_out": false,
+      "text": "The {title} is not reachable through its health endpoint."
+    },
+    {
+      "id": "s33",
+      "held_out": false,
+      "text": "The {title} failed its startup health verification."
+    },
+    {
+      "id": "s34",
+      "held_out": false,
+      "text": "The {title} is not responding during the health audit."
+    },
+    {
+      "id": "s35",
+      "held_out": false,
+      "text": "The {title} is down according to the latest alert feed."
+    },
+    {
+      "id": "s36",
+      "held_out": false,
+      "text": "The {title} failed its health status check this afternoon."
+    },
+    {
+      "id": "s37",
+      "held_out": false,
+      "text": "The {title} is not answering health probe requests."
+    },
+    {
+      "id": "s38",
+      "held_out": false,
+      "text": "The {title} is reported as unhealthy by the alert system."
+    },
+    {
+      "id": "s39",
+      "held_out": false,
+      "text": "The {title} did not pass the health check after configuration change."
+    },
+    {
+      "id": "s40",
+      "held_out": false,
+      "text": "The {title} is down as shown on the service status page."
+    },
+    {
+      "id": "s41",
+      "held_out": false,
+      "text": "The {title} failed its health verification during the smoke run."
+    },
+    {
+      "id": "s42",
+      "held_out": false,
+      "text": "The {title} is not responding to health queries from monitoring."
+    },
+    {
+      "id": "s43",
+      "held_out": false,
+      "text": "The {title} is marked as non-functional in the incident log."
+    },
+    {
+      "id": "s44",
+      "held_out": false,
+      "text": "The {title} failed its health check during the nightly run."
+    },
+    {
+      "id": "s45",
+      "held_out": false,
+      "text": "The {title} is not reachable in the recent health scan."
+    },
+    {
+      "id": "s46",
+      "held_out": false,
+      "text": "The {title} is down according to the automated alert."
+    },
+    {
+      "id": "s47",
+      "held_out": false,
+      "text": "The {title} failed its health probe during the load test."
+    },
+    {
+      "id": "s48",
+      "held_out": false,
+      "text": "The {title} is not responding to any health checks right now."
+    },
+    {
+      "id": "s49",
+      "held_out": false,
+      "text": "The {title} is marked failed after the recent deployment."
+    },
+    {
+      "id": "s50",
+      "held_out": false,
+      "text": "The {title} did not pass its health verification step today."
+    },
+    {
+      "id": "h01",
+      "held_out": true,
+      "text": "Alert raised because the {title} is not passing its health validation."
+    },
+    {
+      "id": "h02",
+      "held_out": true,
+      "text": "The {title} is reported as non-responsive on the status board."
+    },
+    {
+      "id": "h03",
+      "held_out": true,
+      "text": "Support received complaints that the {title} is down."
+    },
+    {
+      "id": "h04",
+      "held_out": true,
+      "text": "The {title} failed its basic health verification this evening."
+    },
+    {
+      "id": "h05",
+      "held_out": true,
+      "text": "The {title} is not answering health probe traffic."
+    },
+    {
+      "id": "h06",
+      "held_out": true,
+      "text": "The {title} shows as unhealthy in the monitoring feed."
+    },
+    {
+      "id": "h07",
+      "held_out": true,
+      "text": "The {title} is not returning a healthy signal after upgrade."
+    },
+    {
+      "id": "h08",
+      "held_out": true,
+      "text": "The {title} did not pass its readiness test during deployment."
+    },
+    {
+      "id": "h09",
+      "held_out": true,
+      "text": "The {title} is offline according to the incident dashboard."
+    },
+    {
+      "id": "h10",
+      "held_out": true,
+      "text": "The {title} is failing its health assessment after a change."
+    },
+    {
+      "id": "h11",
+      "held_out": true,
+      "text": "The {title} is not responding to health checks after scheduled maintenance."
+    },
+    {
+      "id": "h12",
+      "held_out": true,
+      "text": "The {title} failed its health check during the pre-release test."
+    },
+    {
+      "id": "h13",
+      "held_out": true,
+      "text": "The {title} is marked down in the alert console."
+    },
+    {
+      "id": "h14",
+      "held_out": true,
+      "text": "The {title} is not reachable via its health check endpoint."
+    },
+    {
+      "id": "h15",
+      "held_out": true,
+      "text": "The {title} did not pass health verification during startup."
+    },
+    {
+      "id": "h16",
+      "held_out": true,
+      "text": "The {title} is flagged as failing in the service monitor."
+    },
+    {
+      "id": "h17",
+      "held_out": true,
+      "text": "The {title} is down based on the latest health report."
+    },
+    {
+      "id": "h18",
+      "held_out": true,
+      "text": "The {title} failed its health probe during the routine check."
+    },
+    {
+      "id": "h19",
+      "held_out": true,
+      "text": "The {title} is not responding to health check attempts today."
+    },
+    {
+      "id": "h20",
+      "held_out": true,
+      "text": "The {title} is marked as non-functional by the monitoring system."
+    }
   ],
   "asks": [
-    {"id": "a01", "held_out": false, "text": "Find the cause and get it working again."},
-    {"id": "a02", "held_out": false, "text": "Please investigate and restore it."},
-    {"id": "a03", "held_out": false, "text": "Take a look and fix what is broken."},
-    {"id": "a04", "held_out": false, "text": "Work out what went wrong and repair it."},
-    {"id": "a05", "held_out": false, "text": "Bring it back to a healthy state."},
-    {"id": "b01", "held_out": true, "text": "Diagnose it and put things right."},
-    {"id": "b02", "held_out": true, "text": "Track down the problem and resolve it."}
+    {
+      "id": "a01",
+      "held_out": false,
+      "text": "Find the cause and get it working again."
+    },
+    {
+      "id": "a02",
+      "held_out": false,
+      "text": "Please investigate and restore it."
+    },
+    {
+      "id": "a03",
+      "held_out": false,
+      "text": "Work out what went wrong and repair it."
+    },
+    {
+      "id": "a04",
+      "held_out": false,
+      "text": "Track down the problem and resolve it."
+    },
+    {
+      "id": "a05",
+      "held_out": false,
+      "text": "Diagnose the failure and bring the service back online."
+    },
+    {
+      "id": "a06",
+      "held_out": false,
+      "text": "Identify the issue and make it functional again."
+    },
+    {
+      "id": "a07",
+      "held_out": false,
+      "text": "Look into the outage and fix the service."
+    },
+    {
+      "id": "a08",
+      "held_out": false,
+      "text": "Figure out why it failed and bring it back."
+    },
+    {
+      "id": "a09",
+      "held_out": false,
+      "text": "Determine the problem and restore normal operation."
+    },
+    {
+      "id": "a10",
+      "held_out": false,
+      "text": "Uncover the reason it is down and fix it."
+    },
+    {
+      "id": "a11",
+      "held_out": false,
+      "text": "Analyze the failure and get the service running."
+    },
+    {
+      "id": "a12",
+      "held_out": false,
+      "text": "Pinpoint the issue and return it to service."
+    },
+    {
+      "id": "a13",
+      "held_out": false,
+      "text": "Examine the outage and bring it back up."
+    },
+    {
+      "id": "a14",
+      "held_out": false,
+      "text": "Discover the root cause and make it work."
+    },
+    {
+      "id": "a15",
+      "held_out": false,
+      "text": "Assess the problem and restore functionality."
+    },
+    {
+      "id": "a16",
+      "held_out": false,
+      "text": "Search for the fault and resolve the downtime."
+    },
+    {
+      "id": "a17",
+      "held_out": false,
+      "text": "Locate the failure and bring the service online."
+    },
+    {
+      "id": "a18",
+      "held_out": false,
+      "text": "Probe the issue and get it operating again."
+    },
+    {
+      "id": "a19",
+      "held_out": false,
+      "text": "Study the symptom and fix the service."
+    },
+    {
+      "id": "a20",
+      "held_out": false,
+      "text": "Inspect the problem and return it to health."
+    },
+    {
+      "id": "b01",
+      "held_out": true,
+      "text": "Find the issue and bring it back online."
+    },
+    {
+      "id": "b02",
+      "held_out": true,
+      "text": "Investigate the outage and restore functionality."
+    },
+    {
+      "id": "b03",
+      "held_out": true,
+      "text": "Determine why it failed and fix it."
+    },
+    {
+      "id": "b04",
+      "held_out": true,
+      "text": "Identify the cause and get the service running."
+    },
+    {
+      "id": "b05",
+      "held_out": true,
+      "text": "Look into the problem and make it work again."
+    },
+    {
+      "id": "b06",
+      "held_out": true,
+      "text": "Uncover the fault and bring the service up."
+    },
+    {
+      "id": "b07",
+      "held_out": true,
+      "text": "Diagnose the issue and return it to operation."
+    },
+    {
+      "id": "b08",
+      "held_out": true,
+      "text": "Track the failure and restore the service."
+    },
+    {
+      "id": "b09",
+      "held_out": true,
+      "text": "Analyze why it is down and fix the problem."
+    },
+    {
+      "id": "b10",
+      "held_out": true,
+      "text": "Pinpoint the cause and get it operational."
+    }
   ]
 }
