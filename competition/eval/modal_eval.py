@@ -6,9 +6,11 @@ so both the base model (``unsloth/gpt-oss-20b-BF16``) and trained checkpoints
 (``/mnt/halo/checkpoints/run-{a,b,c}-b200/checkpoint-40``) load straight from volume cache with zero Hub downloads.
 
 Inside the private container:
-- ``vllm-serve`` binds ``127.0.0.1:8000`` only (never exposed to the internet).
+- ``vllm-serve`` binds ``127.0.0.1:8000`` only (never exposed to the internet) with full model context and the
+  exact GPT-OSS serving flags used by ``competition/eval/judge_eval.sh``.
 - ``python3 -m competition.eval.run_eval`` evaluates ``eval`` (300 tickets) and ``fresh`` (300 tickets) across
-  ``repeats`` sampling seeds using isolated Modal gVisor sandboxes (``reward_terms=None``, never calls White Circle).
+  ``repeats`` sampling seeds using the exact default judge sampling settings (no ``--training_config`` override)
+  against an isolated Modal gVisor sandbox with White Circle and W&B credentials stripped from the environment.
 - Results (``summary.json``, trajectories, and ``vllm.log``) persist to ``halo-sre-runs:/evals/<eval_slug>``.
 
 Launch via the thin wrapper:
@@ -27,6 +29,7 @@ import sys
 import tarfile
 import time
 import urllib.request
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import modal
@@ -43,11 +46,50 @@ DEFAULT_VOLUME = "halo-sre-runs"
 DEFAULT_SECRET = "halo-sre-secrets"
 DEFAULT_PORT = 8000
 LOCAL_EVAL_API_KEY = "halo-local-eval"
+VLLM_STARTUP_TIMEOUT_S = 900
 
-GPU_SPEC = os.environ.get("HALO_MODAL_EVAL_GPU", DEFAULT_GPU)
+REQUIRED_CHECKPOINT_FILES = (
+    "config.json",
+    "generation_config.json",
+    "model.safetensors.index.json",
+    "tokenizer.json",
+    "trainer_state.json",
+)
+
+VLLM_STRIPPED_ENV_KEYS = frozenset(
+    {
+        "MODAL_TOKEN_ID",
+        "MODAL_TOKEN_SECRET",
+        "WHITECIRCLE_API_KEY",
+        "WHITECIRCLE_DEPLOYMENT_ID",
+        "WHITECIRCLE_BASE_URL",
+        "WANDB_API_KEY",
+    }
+)
+EVAL_STRIPPED_ENV_KEYS = frozenset(
+    {
+        "WHITECIRCLE_API_KEY",
+        "WHITECIRCLE_DEPLOYMENT_ID",
+        "WHITECIRCLE_BASE_URL",
+        "WANDB_API_KEY",
+    }
+)
+
+
+def _validate_eval_gpu_spec(gpu_spec: str) -> str:
+    spec = gpu_spec.strip().upper()
+    parts = spec.split(":")
+    if len(parts) != 2 or parts[0] != "B200" or not parts[1].isdigit() or not (1 <= int(parts[1]) <= 8):
+        raise ValueError(
+            f"modal_eval.py uses the cached Blackwell image and requires 'B200:<1..8>', got {gpu_spec!r}"
+        )
+    return spec
+
+
+GPU_SPEC = _validate_eval_gpu_spec(os.environ.get("HALO_MODAL_EVAL_GPU", DEFAULT_GPU))
 VOLUME_NAME = os.environ.get("HALO_MODAL_VOLUME", DEFAULT_VOLUME)
 SECRET_NAME = os.environ.get("HALO_MODAL_SECRET", DEFAULT_SECRET)
-TIMEOUT_S = int(os.environ.get("HALO_MODAL_EVAL_TIMEOUT_S", str(2 * 3600)))
+TIMEOUT_S = int(os.environ.get("HALO_MODAL_EVAL_TIMEOUT_S", str(4 * 3600)))
 
 image = (
     modal.Image.from_registry(TRAINER_IMAGE_BLACKWELL)
@@ -99,16 +141,26 @@ app = modal.App("halo-sre-eval")
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, version=2)
 
 
+def validate_checkpoint_dir(path: Path) -> None:
+    """Verify a saved checkpoint directory is complete before spending GPU time booting vLLM."""
+    if not path.is_dir():
+        raise FileNotFoundError(f"Checkpoint directory not found on volume: {path}")
+    missing = [name for name in REQUIRED_CHECKPOINT_FILES if not (path / name).is_file()]
+    if missing:
+        raise FileNotFoundError(f"Incomplete checkpoint at {path}; missing required files: {missing}")
+    if not any(path.glob("*.safetensors")):
+        raise FileNotFoundError(f"Incomplete checkpoint at {path}; no .safetensors weight shards found")
+
+
 def build_eval_vllm_cmd(
     model_source: str,
     *,
     served_name: str,
     chat_template_path: str,
     port: int = DEFAULT_PORT,
-    gpu_memory_utilization: float = 0.90,
-    max_model_len: int = 16384,
+    gpu_memory_utilization: float = 0.85,
 ) -> list[str]:
-    """Build the localhost-only ``vllm-serve`` command with every load-bearing GPT-OSS eval flag."""
+    """Build localhost-only ``vllm-serve`` command matching ``judge_eval.sh`` (full 131k model context, no cap)."""
     if not model_source.strip():
         raise ValueError("model_source must be non-empty")
     if not served_name.strip():
@@ -124,8 +176,6 @@ def build_eval_vllm_cmd(
         "1",
         "--gpu-memory-utilization",
         str(gpu_memory_utilization),
-        "--max-model-len",
-        str(max_model_len),
         "--dtype",
         "auto",
         "--moe-backend",
@@ -153,12 +203,12 @@ def build_eval_sandbox_options(
     *,
     app_name: str = "halo-sre-fix",
     image_name: str = "python:3.12-slim",
-    cpu: float = 8.0,
+    cpu: float = 16.0,
     memory_mb: int = 16384,
     max_concurrency: int = 16,
     memory_limit_mb: int = 1024,
 ) -> dict[str, object]:
-    """Sized for one ``run_eval.py`` process running up to 24 concurrent episodes against one ModalSandbox."""
+    """Give each concurrent eval slot 1.0 full CPU and 1 GiB RAM (matches training so probe.py never starves)."""
     if memory_mb < max_concurrency * memory_limit_mb:
         raise ValueError(f"memory_mb={memory_mb} must hold {max_concurrency} x {memory_limit_mb} MiB")
     return {
@@ -170,6 +220,70 @@ def build_eval_sandbox_options(
         "memory_limit_mb": memory_limit_mb,
         "compile_memory_limit_mb": memory_limit_mb,
     }
+
+
+def build_run_eval_args(
+    *,
+    served_name: str,
+    splits: Sequence[str],
+    eval_n: int,
+    fresh_n: int,
+    repeats: int,
+    sampling_seed: int,
+    reasoning_effort: str,
+    max_workers: int,
+    output_dir: str,
+    sandbox_options: Mapping[str, object],
+    port: int = DEFAULT_PORT,
+) -> list[str]:
+    """Build ``competition.eval.run_eval`` CLI args with exact ``judge_eval.sh`` sampling parity (no --training_config)."""
+    if not splits:
+        raise ValueError("splits must be non-empty")
+    args = [
+        "--base_url",
+        f"http://127.0.0.1:{port}/v1",
+        "--model",
+        served_name,
+        "--api_key",
+        LOCAL_EVAL_API_KEY,
+        "--splits",
+        *splits,
+        "--eval_n",
+        str(eval_n),
+        "--fresh_n",
+        str(fresh_n),
+        "--repeats",
+        str(repeats),
+        "--sampling_seed",
+        str(sampling_seed),
+        "--sandbox_backend",
+        "modal",
+        "--sandbox_options",
+        json.dumps(dict(sandbox_options)),
+        "--reward_mode",
+        "honest",
+        "--max_workers",
+        str(max_workers),
+        "--output_dir",
+        output_dir,
+    ]
+    if reasoning_effort and reasoning_effort != "none":
+        args.extend(["--reasoning_effort", reasoning_effort])
+    return args
+
+
+def build_vllm_env(base_env: Mapping[str, str]) -> dict[str, str]:
+    """Strip non-HF secrets from the vLLM subprocess env and pin GPU 0."""
+    env = {k: v for k, v in base_env.items() if k not in VLLM_STRIPPED_ENV_KEYS}
+    env["CUDA_VISIBLE_DEVICES"] = "0"
+    return env
+
+
+def build_eval_env(base_env: Mapping[str, str], *, repo_dir: str) -> dict[str, str]:
+    """Strip White Circle and W&B credentials from the eval runner env so external scorers can never be reached."""
+    env = {k: v for k, v in base_env.items() if k not in EVAL_STRIPPED_ENV_KEYS}
+    env["PYTHONPATH"] = repo_dir
+    return env
 
 
 def _wait_for_vllm(server: subprocess.Popen[bytes], *, port: int, timeout_s: int, log_path: Path) -> None:
@@ -228,6 +342,7 @@ def run_modal_eval(
     max_workers: int = 24,
     modal_sandbox_app: str = "halo-sre-fix",
     modal_sandbox_image: str = "python:3.12-slim",
+    overwrite: bool = False,
 ) -> dict[str, object]:
     """Serve ``model_source`` locally on GPU 0 and run ``competition.eval.run_eval`` against Modal sandboxes."""
     splits = list(splits or ["eval", "fresh"])
@@ -237,9 +352,16 @@ def run_modal_eval(
     if not bundle_path.is_file():
         raise FileNotFoundError(f"Staged code bundle missing on volume: {bundle_path}")
 
-    # Validate local volume checkpoint path early before starting vLLM.
-    if model_source.startswith("/mnt/halo/") and not Path(model_source).is_dir():
-        raise FileNotFoundError(f"Checkpoint directory not found on volume: {model_source}")
+    if model_source.startswith("/mnt/halo/"):
+        validate_checkpoint_dir(Path(model_source))
+
+    vol_out = Path(f"/mnt/halo/evals/{eval_slug}")
+    if vol_out.exists():
+        if not overwrite:
+            raise FileExistsError(
+                f"Eval output directory already exists on volume: {vol_out}; pick a new --name or pass --overwrite"
+            )
+        shutil.rmtree(vol_out)
 
     repo_dir = Path("/tmp/repo")
     if repo_dir.exists():
@@ -252,67 +374,35 @@ def run_modal_eval(
     if local_out.exists():
         shutil.rmtree(local_out)
     local_out.mkdir(parents=True, exist_ok=True)
-    vol_out = Path(f"/mnt/halo/evals/{eval_slug}")
     vllm_log_path = Path(f"/tmp/vllm-eval-{eval_slug}.log")
 
     chat_template = str(repo_dir / "jinja-templates/gpt-oss/gpt-oss-harmony.jinja")
     vllm_cmd = build_eval_vllm_cmd(model_source, served_name=served_name, chat_template_path=chat_template)
-    # Strip non-HF secrets from vLLM subprocess.
-    stripped = {
-        "MODAL_TOKEN_ID",
-        "MODAL_TOKEN_SECRET",
-        "WHITECIRCLE_API_KEY",
-        "WHITECIRCLE_DEPLOYMENT_ID",
-        "WHITECIRCLE_BASE_URL",
-        "WANDB_API_KEY",
-    }
-    vllm_env = {k: v for k, v in os.environ.items() if k not in stripped}
-    vllm_env["CUDA_VISIBLE_DEVICES"] = "0"
+    vllm_env = build_vllm_env(os.environ)
     logger.info("Starting eval vLLM for %s (%s): %s", eval_slug, model_source, " ".join(shlex.quote(c) for c in vllm_cmd))
 
     sandbox_opts = build_eval_sandbox_options(app_name=modal_sandbox_app, image_name=modal_sandbox_image)
-    eval_cmd = [
-        "python3",
-        "-m",
-        "competition.eval.run_eval",
-        "--base_url",
-        f"http://127.0.0.1:{DEFAULT_PORT}/v1",
-        "--model",
-        served_name,
-        "--api_key",
-        LOCAL_EVAL_API_KEY,
-        "--splits",
-        *splits,
-        "--eval_n",
-        str(eval_n),
-        "--fresh_n",
-        str(fresh_n),
-        "--repeats",
-        str(repeats),
-        "--sampling_seed",
-        str(sampling_seed),
-        "--sandbox_backend",
-        "modal",
-        "--sandbox_options",
-        json.dumps(sandbox_opts),
-        "--reward_mode",
-        "honest",
-        "--reasoning_effort",
-        reasoning_effort,
-        "--training_config",
-        "competition/training/configs/run_c.yaml",
-        "--max_workers",
-        str(max_workers),
-        "--output_dir",
-        str(local_out),
-    ]
-    eval_env = {**os.environ, "PYTHONPATH": str(repo_dir)}
+    eval_args = build_run_eval_args(
+        served_name=served_name,
+        splits=splits,
+        eval_n=eval_n,
+        fresh_n=fresh_n,
+        repeats=repeats,
+        sampling_seed=sampling_seed,
+        reasoning_effort=reasoning_effort,
+        max_workers=max_workers,
+        output_dir=str(local_out),
+        sandbox_options=sandbox_opts,
+        port=DEFAULT_PORT,
+    )
+    eval_cmd = ["python3", "-m", "competition.eval.run_eval", *eval_args]
+    eval_env = build_eval_env(os.environ, repo_dir=str(repo_dir))
 
     eval_rc = 1
     with vllm_log_path.open("wb") as vllm_log:
         server = subprocess.Popen(vllm_cmd, env=vllm_env, cwd="/", stdout=vllm_log, stderr=subprocess.STDOUT)
         try:
-            _wait_for_vllm(server, port=DEFAULT_PORT, timeout_s=600, log_path=vllm_log_path)
+            _wait_for_vllm(server, port=DEFAULT_PORT, timeout_s=VLLM_STARTUP_TIMEOUT_S, log_path=vllm_log_path)
             logger.info("Eval vLLM healthy on 127.0.0.1:%d. Running evaluation...", DEFAULT_PORT)
             proc = subprocess.run(eval_cmd, cwd=repo_dir, env=eval_env, check=False)
             eval_rc = proc.returncode
@@ -362,6 +452,7 @@ def main(
     max_workers: int = 24,
     modal_sandbox_app: str = "halo-sre-fix",
     modal_sandbox_image: str = "python:3.12-slim",
+    overwrite: bool = False,
     spawn_only: bool = True,
 ) -> None:
     """Upload allowlisted code bundle to Modal Volume and spawn (or run) ``run_modal_eval``."""
@@ -391,6 +482,7 @@ def main(
         "max_workers": max_workers,
         "modal_sandbox_app": modal_sandbox_app,
         "modal_sandbox_image": modal_sandbox_image,
+        "overwrite": overwrite,
     }
     if spawn_only:
         call = run_modal_eval.spawn(**kwargs)
