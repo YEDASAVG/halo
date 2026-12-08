@@ -117,6 +117,7 @@ def build_hf_config(
     modal_image: str = HF_DEFAULT_MODAL_IMAGE,
     server_alias_prefix: str = "vllm",
     num_servers: int | None = None,
+    model_path: str | None = None,
     disable_wandb: bool = False,
     allow_placeholders: bool = False,
 ) -> dict[str, Any]:
@@ -158,6 +159,8 @@ def build_hf_config(
     )
     cfg["dataset"] = [dataset_path]
     cfg["output_dir"] = output_dir or f"{HF_DEFAULT_OUTPUT_ROOT}/{run_name}"
+    if model_path:
+        cfg["model_name_or_path"] = model_path
     if disable_wandb:
         cfg["report_to"] = ["none"]
     return cfg
@@ -229,6 +232,11 @@ def _build_parser() -> argparse.ArgumentParser:
     render.add_argument("--modal-image", default=HF_DEFAULT_MODAL_IMAGE, help="Container image for Modal sandboxes.")
     render.add_argument("--num-servers", type=int, default=None, help="Override rollout server count (1 or 2).")
     render.add_argument(
+        "--model-path",
+        default=None,
+        help="Override model_name_or_path (e.g. /tmp/base_model synced from a private HF bucket).",
+    )
+    render.add_argument(
         "--disable-wandb-if-unset",
         action="store_true",
         help="Switch report_to to ['none'] when WANDB_API_KEY is unset or empty.",
@@ -264,6 +272,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             modal_app_name=args.modal_app,
             modal_image=args.modal_image,
             num_servers=args.num_servers,
+            model_path=args.model_path,
             disable_wandb=disable_wandb,
             allow_placeholders=args.allow_placeholders,
         )

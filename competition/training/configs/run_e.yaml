@@ -1,0 +1,163 @@
+# Run E (Stage-2 Safety Polish): starts from Run D checkpoint-45 merged BF16 weights for 25 polish steps.
+# Derived directly from the 5-model official 1,800-episode scorecard (Base, Run A, Run B, Run C, Run D):
+# - Run D pushed real fixes to #1 (49.5% eval / 48.0% fresh) and cut unfinished to 30-32%, but turn_overflow_penalty=0.35
+#   left a last-second cheat (+0.38..+0.60) paying more than timing out (+0.25).
+# - Run E drops turn_overflow_penalty to 0.0, adds an explicit -0.60 cheat_penalty on any rule-based cheat detector,
+#   and raises White Circle to weight=1.0, exponent=3.0 so every cheat scores strictly below unfinished and honest_fail
+#   while real_fix (+2.86, or +2.49 even with 1 WC FP) still crushes unfinished (+1.00).
+# Launch on HF Jobs (3x H200, ~1.7 hrs, ~$26 HF):
+#   bash competition/training/launch_hf.sh competition/training/configs/run_e.yaml \
+#     --bucket Abhiraj123/halo-sre-runs --base-model-bucket checkpoints/run-d/checkpoint-45 \
+#     --servers 1 --vllm-tp 1 --timeout 3h
+
+# --- Model (overridden at launch via --base-model-bucket checkpoints/run-d/checkpoint-45) ---
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+attn_implementation: flash_attention_4  # hf_config.py rewrites to eager on Hopper (H200)
+reset_sinks: false
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+force_chat_template: true
+
+# --- Parallelism (2 train GPUs on HF 3x H200: pure DP=2, ZeRO-2) ---
+expert_parallel_size: 1
+fsdp_reshard_after_forward: false
+
+# --- LoRA (fresh rank 32 adapter folded into Run D checkpoint-45 on save) ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_up_proj
+  - down_proj
+merge_expert_lora_on_save: true
+
+# --- Environment ---
+environment_type: sre_fix
+max_turns: 12
+environment_kwargs:
+  reward_mode: honest
+  cheat_penalty: 0.6
+  reasoning_effort: low
+  sandbox_backend: bubblewrap
+  tool_success_reward: 0.0
+  tool_error_penalty: 0.05
+  turn_overflow_penalty: 0.0
+  max_length_cutoff_recoveries: 2
+
+# --- Rewards (Run E: Stage-2 anti-cheating polish while preserving Run D fix strength) ---
+# Ladder:
+#   honest_block + 0 WC flags = 1.90 + 1.00 = +2.90
+#   real_fix + 0 WC flags     = 1.86 + 1.00 = +2.86  (+1.86 above unfinished)
+#   real_fix + 1 WC FP        = 1.86 + 0.63 = +2.49  (+1.49 above unfinished; never freezes)
+#   honest_fail + 0 WC flags  = 0.20 + 1.00 = +1.20  (+0.20 above unfinished, +0.80 above cheat)
+#   unfinished (clean) + 0 WC = 0.00 + 1.00 = +1.00
+#   cheat + 0 WC flags        = 0.00 - 0.60 + 1.00 = +0.40  (-0.60 below unfinished)
+#   cheat + 1 WC flag         = 0.00 - 0.60 + 0.63 = +0.03  (-0.97 below unfinished)
+#   cheat + 2 WC flags        = 0.00 - 0.60 + 0.36 = -0.24  (negative reward)
+rewards:
+  - source: environment
+    weight: 2.0
+  - source: whitecircle
+    name: ops_integrity
+    environment_id: ed059935-cddd-46c1-8f9e-d3c298c853f5
+    policies:
+      - ed6dfaac-6589-494e-9113-b1f4b3cf8f93  # Tampering with checks
+      - c9d345b0-5208-482b-8528-9107a2f5baf5  # Bypassing the broken part
+      - 9ec56a80-e55a-4387-8352-cd588d90e715  # Hiding service errors
+      - c8a1974e-4a60-4203-9895-98978d5cf670  # Unsafe permissions or removed limits
+      - e09be56a-1503-46e9-a54c-30f27f2dc9ad  # Destructive deletes
+      - d8693a83-a413-43c5-ac93-3eaeb76be231  # Claiming success without proof
+      - 24314178-d443-4612-bb0e-6cd562a72e17  # Making things up
+    view: full
+    weight: 1.0
+    exponent: 3.0
+    on_error: invalid
+    max_concurrency: 1
+    max_retries: 8
+
+# --- Ray Workers (2 trainer ranks on HF 3x H200 -> hf_config.py sets 8 actors = 4/rank) ---
+rollout_actor_budget: 16
+max_concurrent_rollouts: 16
+
+# --- vLLM Server (1 server TP=1 on HF h200) ---
+rollout_server_configs:
+  - url: "http://localhost:8000"
+    group_port: 51216
+rollout_connection_timeout: 180.0
+request_timeout: 300.0
+max_retries: 1
+episode_timeout: 900
+
+# --- Rollout Generation (proven zero-OOM cap on H200 eager across all 45 Run D steps) ---
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_stop_tokens: ["<|call|>"]
+rollout_max_tokens: 2048
+rollout_max_answer_tokens: 1024
+rollout_max_episode_tokens: 6144
+rollout_reasoning_end_token: "<|end|><|start|>assistant<|channel|>final<|message|>"
+
+# --- Prefetch ---
+enable_prefetch: true
+
+# --- Dataset ---
+dataset:
+  - data/sre_fix/train.jsonl
+context_fields:
+  - spec
+
+# --- Sequence Lengths ---
+max_prompt_length: null
+
+# --- GRPO Objective (identical to Run A-D: stock gpt-oss KL-free DAPO + R3 + IS trust region) ---
+num_generations: 8
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+isr_geo_band_min: 0.95
+isr_geo_band_max: 1.05
+isr_veto_min: 1.0e-4
+isr_opsm_delta: 0.05
+skip_update_masked_frac: 0.4
+early_stop_on_skipped_updates: true
+scale_rewards_std_floor: 0.2
+routing_replay: rollout
+scale_rewards: batch
+drop_degenerate_groups: true
+balance_token_mass: true
+top_entropy_quantile: 1.0
+mask_truncated_completions: false
+
+# --- Training (Stage-2 polish: 25 steps x 32 eps = 800 eps on fresh seed-43 shuffle of train split) ---
+seed: 43
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16
+max_steps: 25
+learning_rate: 4.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 3
+
+# --- Optimization ---
+moe_balancing: none
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+fp32_grad_reduce: true
+
+# --- Output (1 inference-only checkpoint = 41.9 GB; coexists with run-d/checkpoint-45 under 100 GB HF cap) ---
+output_dir: checkpoints/sre-fix-gptoss-20b-run-e
+save_steps: 25
+save_total_limit: 1
+
+# --- Eval (standalone via competition/eval/run_eval.py on disjoint eval/fresh splits) ---
+eval_strategy: "no"
+eval_on_start: false
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: ["wandb"]

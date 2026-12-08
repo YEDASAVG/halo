@@ -23,6 +23,7 @@ DOCKER_CONTEXT="${HALO_DOCKER_CONTEXT:-halo}"
 
 CONFIG=""
 BUCKET=""
+BASE_MODEL_BUCKET=""
 GROUP=""
 SERVERS_OVERRIDE=""
 VLLM_TP=1
@@ -40,6 +41,7 @@ Usage:
 
 Options:
   --bucket <user/bucket>   Private Hugging Face Storage Bucket for checkpoints (required)
+  --base-model-bucket <p>  Optional relpath inside --bucket to start from a merged checkpoint (e.g. checkpoints/run-d/checkpoint-45)
   --group <name>           HF network group name (default: sre-<run>-<timestamp>, <=46 chars)
   --servers <1|2>          Override rollout server count (1 -> 2 train GPUs + 1 vLLM; 2 -> 4 train + 2 vLLM)
   --vllm-tp <1|2>          GPUs per vLLM job: 1 -> h200 ($5/hr), 2 -> h200x2 ($10/hr) (default: 1)
@@ -56,6 +58,7 @@ ORIG_ARGS=("$@")
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bucket) BUCKET="${2:?missing value for --bucket}"; shift 2 ;;
+    --base-model-bucket) BASE_MODEL_BUCKET="${2:?missing value for --base-model-bucket}"; shift 2 ;;
     --group) GROUP="${2:?missing value for --group}"; shift 2 ;;
     --servers) SERVERS_OVERRIDE="${2:?missing value for --servers}"; shift 2 ;;
     --vllm-tp) VLLM_TP="${2:?missing value for --vllm-tp}"; shift 2 ;;
@@ -168,6 +171,10 @@ python -m competition.training.hf_config stage --repo-root "$REPO_ROOT" --out "$
 tar -czf "${STAGE_BUNDLE}/code.tar.gz" -C "$STAGE_DIR" .
 
 RENDER_FLAGS=(--base "$CONFIG_REL" --out "${STAGE_ROOT}/preview.yaml" --run-name "$RUN_SLUG" --network-group-prefix "preview-" --modal-app "$MODAL_APP" --modal-image "$MODAL_IMAGE" --num-servers "$SERVERS" --disable-wandb-if-unset)
+if [[ -n "$BASE_MODEL_BUCKET" ]]; then
+  BASE_MODEL_BUCKET="${BASE_MODEL_BUCKET#/}"
+  RENDER_FLAGS+=(--model-path /tmp/base_model)
+fi
 if [[ "$DRY_RUN" -eq 1 ]]; then
   RENDER_FLAGS+=(--allow-placeholders)
 fi
@@ -188,8 +195,12 @@ VLLM_COMMON_ARGS=(
   -v "${STAGE_DIR}/jinja-templates/gpt-oss:/jinja-templates/gpt-oss:ro"
 )
 
+VLLM_MODEL_ARG="$MODEL"
+if [[ -n "$BASE_MODEL_BUCKET" ]]; then
+  VLLM_MODEL_ARG="/tmp/base_model"
+fi
 VLLM_SERVE_CMD=(
-  vllm serve "$MODEL"
+  vllm serve "$VLLM_MODEL_ARG"
   --port 8000
   --tensor-parallel-size "$VLLM_TP"
   --gpu-memory-utilization 0.85
@@ -207,6 +218,17 @@ VLLM_SERVE_CMD=(
   --reasoning-parser-plugin /opt/gpt_oss_reasoning_parser.py
   --reasoning-parser openai_gptoss
 )
+if [[ -n "$BASE_MODEL_BUCKET" ]]; then
+  VLLM_SERVE_CMD+=(--served-model-name /tmp/base_model)
+  printf -v VLLM_CMD_STR ' %q' "${VLLM_SERVE_CMD[@]}"
+  printf -v BASE_MODEL_URI_Q '%q' "hf://buckets/${BUCKET}/${BASE_MODEL_BUCKET}"
+  VLLM_JOB_CMD=(
+    bash -lc
+    "set -euo pipefail; mkdir -p /tmp/base_model; echo 'Syncing base checkpoint -> /tmp/base_model...' >&2; hf buckets sync ${BASE_MODEL_URI_Q} /tmp/base_model --exclude '*.tmp*' --exclude 'optimizer*' --exclude 'rng_state*' --exclude 'resume_adapter*' --exclude 'scheduler.pt' --exclude 'prefetch_pending*'; exec${VLLM_CMD_STR}"
+  )
+else
+  VLLM_JOB_CMD=("${VLLM_SERVE_CMD[@]}")
+fi
 
 # Build trainer secret flags (never send unused keys; vLLM receives HF_TOKEN only).
 TRAINER_SECRET_ARGS=(--secrets HF_TOKEN --secrets MODAL_TOKEN_ID --secrets MODAL_TOKEN_SECRET)
@@ -227,6 +249,19 @@ if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   printf -v EXTRA_QUOTED ' %q' "${EXTRA_ARGS[@]}"
 fi
 
+TRAINER_SYNC_BASE_BLOCK=""
+TRAINER_MODEL_PATH_FLAG=""
+if [[ -n "$BASE_MODEL_BUCKET" ]]; then
+  printf -v TRAINER_BASE_URI_Q '%q' "hf://buckets/${BUCKET}/${BASE_MODEL_BUCKET}"
+  TRAINER_SYNC_BASE_BLOCK=$(cat <<SYNC_EOF
+mkdir -p /tmp/base_model
+echo "Syncing base checkpoint ${TRAINER_BASE_URI_Q} -> /tmp/base_model..." >&2
+hf buckets sync ${TRAINER_BASE_URI_Q} /tmp/base_model --exclude "*.tmp*" --exclude "optimizer*" --exclude "rng_state*" --exclude "resume_adapter*" --exclude "scheduler.pt" --exclude "prefetch_pending*"
+SYNC_EOF
+  )
+  TRAINER_MODEL_PATH_FLAG=" --model-path /tmp/base_model"
+fi
+
 TRAINER_SCRIPT=$(cat <<EOF
 set -euo pipefail
 LOCAL_OUT="/tmp/checkpoints/${RUN_SLUG}"
@@ -239,9 +274,11 @@ cleanup() {
     hf jobs cancel "\${jid}" >/dev/null 2>&1 || true
   done
   if [[ -d "\${LOCAL_OUT}" ]] && [[ -n "\$(ls -A "\${LOCAL_OUT}" 2>/dev/null || true)" ]]; then
-    echo "Syncing \${LOCAL_OUT} -> \${REMOTE_OUT} (inference files only; excluding resume_adapter/scheduler/prefetch)..." >&2
+    echo "Syncing \${LOCAL_OUT} -> \${REMOTE_OUT} (inference files only; excluding optimizer/resume_adapter/scheduler/prefetch)..." >&2
     hf buckets sync "\${LOCAL_OUT}" "\${REMOTE_OUT}" \
       --exclude "*.tmp*" \
+      --exclude "*/optimizer*" \
+      --exclude "*/rng_state*" \
       --exclude "*/resume_adapter/*" \
       --exclude "*/resume_adapter.json" \
       --exclude "*/scheduler.pt" \
@@ -253,6 +290,7 @@ cleanup() {
 trap cleanup EXIT
 mkdir -p /tmp/repo "\${LOCAL_OUT}"
 tar -xzf /repo/code.tar.gz -C /tmp/repo
+${TRAINER_SYNC_BASE_BLOCK}
 export PYTHONPATH=/tmp/repo
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
@@ -272,7 +310,7 @@ python -m competition.training.hf_config render \
   --output-dir "\${LOCAL_OUT}" \
   --modal-app ${MODAL_APP_Q} \
   --modal-image ${MODAL_IMAGE_Q} \
-  --num-servers ${SERVERS} \
+  --num-servers ${SERVERS}${TRAINER_MODEL_PATH_FLAG} \
   --disable-wandb-if-unset
 for i in \$(seq 0 $((SERVERS - 1))); do
   url="http://\${HF_NETWORK_GROUP_PREFIX:-}vllm-\${i}:8000/health"
@@ -298,6 +336,9 @@ echo "Network group : ${GROUP}"
 echo "vLLM servers  : ${SERVERS} x ${VLLM_FLAVOR} (TP=${VLLM_TP})"
 echo "Trainer       : 1 x ${TRAINER_FLAVOR} (DP=${TRAINER_GPUS})"
 echo "Total GPUs    : ${TOTAL_GPUS} x H200 (~\$${HOURLY_USD}/hr while running, hard timeout ${TIMEOUT})"
+if [[ -n "$BASE_MODEL_BUCKET" ]]; then
+  echo "Base model    : hf://buckets/${BUCKET}/${BASE_MODEL_BUCKET} -> /tmp/base_model"
+fi
 echo "Checkpoints   : hf://buckets/${BUCKET}/checkpoints/${RUN_SLUG}"
 echo "Modal app     : ${MODAL_APP} (${MODAL_IMAGE}, $((TRAINER_GPUS * 4)) sandboxes max)"
 echo "Staged code   : ${STAGE_BUNDLE}/code.tar.gz ($(du -sh "${STAGE_BUNDLE}/code.tar.gz" | awk '{print $1}'))"
@@ -333,7 +374,7 @@ for ((i = 0; i < SERVERS; i++)); do
     --name "sre-${RUN_SLUG}-vllm-${i}" \
     --network-alias "vllm-${i}" \
     "${VLLM_COMMON_ARGS[@]}" \
-    "$VLLM_IMAGE" -- "${VLLM_SERVE_CMD[@]}")"
+    "$VLLM_IMAGE" -- "${VLLM_JOB_CMD[@]}")"
   jid="$(extract_job_id "$raw_out")"
   echo "Submitted vLLM job ${i}: ${jid}"
   VLLM_JOB_IDS+=("$jid")

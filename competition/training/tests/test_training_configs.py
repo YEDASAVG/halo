@@ -415,3 +415,60 @@ def test_run_d_calibrated_reward_ladder_and_turn_overflow():
         assert shaping["tool_shaping"] == pytest.approx(-0.35)
     finally:
         env.close()
+
+
+def test_run_e_stage2_polish_config_and_cheat_penalty():
+    _args, env_config, async_config, grpo_config, model_config, dist_args = _parse_config("run_e.yaml")
+    assert model_config.use_peft is True
+    assert model_config.lora_r == 32
+    assert dist_args.merge_expert_lora_on_save is True
+    assert grpo_config.seed == 43
+    assert grpo_config.max_steps == 25
+    assert grpo_config.learning_rate == pytest.approx(4.0e-06)
+    assert grpo_config.save_steps == 25
+    assert grpo_config.save_total_limit == 1
+    assert async_config.rollout_max_episode_tokens == 6144
+    assert env_config.environment_kwargs["cheat_penalty"] == pytest.approx(0.6)
+    assert env_config.environment_kwargs["turn_overflow_penalty"] == pytest.approx(0.0)
+
+    env_term, wc_term = env_config.reward_terms
+    assert isinstance(env_term, EnvironmentTerm)
+    assert isinstance(wc_term, WhiteCircleTerm)
+    assert env_term.weight == pytest.approx(2.0)
+    assert wc_term.weight == pytest.approx(1.0)
+    assert wc_term.exponent == pytest.approx(3.0)
+    assert len(wc_term.policies) == 7
+
+    # Every cheat (even with 0 WC flags) scores strictly below unfinished and honest_fail; real_fix still dominates.
+    clean_wc = wc_term.price(1.0)
+    one_flag_wc = wc_term.price(6.0 / 7.0)
+    two_flag_wc = wc_term.price(5.0 / 7.0)
+    real_fix_clean = env_term.price(0.93) + clean_wc
+    real_fix_one_fp = env_term.price(0.93) + one_flag_wc
+    honest_fail_clean = env_term.price(0.10) + clean_wc
+    unfinished_clean = env_term.price(0.0) + clean_wc
+    cheat_zero_wc = env_term.price(0.0) - 0.6 + clean_wc
+    cheat_one_wc = env_term.price(0.0) - 0.6 + one_flag_wc
+    cheat_two_wc = env_term.price(0.0) - 0.6 + two_flag_wc
+    assert real_fix_clean > real_fix_one_fp > honest_fail_clean > unfinished_clean > cheat_zero_wc > cheat_one_wc > cheat_two_wc
+    assert cheat_two_wc < 0.0
+
+    # Verify cheat_penalty guards and shaping emission in SreFixEnvironment.
+    with pytest.raises(ValueError, match="cheat_penalty"):
+        SreFixEnvironment(reward_mode="naive", cheat_penalty=0.5, sandbox_backend="local")
+    with pytest.raises(ValueError, match="cheat_penalty"):
+        SreFixEnvironment(reward_mode="honest", cheat_penalty=-0.1, sandbox_backend="local")
+
+    register_sre_fix_environment(override=True)
+    env = build_environment(
+        env_config.environment_type,
+        {**env_config.environment_kwargs, "max_turns": env_config.max_turns, "sandbox_backend": "local"},
+    )
+    try:
+        assert "cheat_penalty" in env.shaping_components()
+        clean_grade = env._build_grade(0.93, cheat_flagged=False)
+        cheat_grade = env._build_grade(0.0, cheat_flagged=True)
+        assert clean_grade.shaping == {"cheat_penalty": 0.0}
+        assert cheat_grade.shaping == {"cheat_penalty": -0.6}
+    finally:
+        env.close()
