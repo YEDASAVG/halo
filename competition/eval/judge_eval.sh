@@ -23,7 +23,7 @@ GPU_MEM="0.85"
 GPU_DEVICES="0"
 SERVE_TIMEOUT=600
 HALO_IMAGE="${HALO_IMAGE:-public.ecr.aws/whitecircle/halo:hopper-1.3.0}"
-VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0}"
+VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0}"
 DOCKER_CONTEXT="${HALO_DOCKER_CONTEXT:-}"
 OUT_DIR=""
 REASONING_EFFORT="low"
@@ -47,7 +47,7 @@ Options:
   --reasoning_effort <lvl>   Reasoning effort passed to run_eval (default: low; pass 'none' to omit)
   --out_dir <dir>            Output directory outside the repo tree (default: temp dir under HALO_SCRATCH or /tmp)
   --image <image>            Halo image for the eval runner (default: public.ecr.aws/whitecircle/halo:hopper-1.3.0)
-  --vllm_image <image>       Halo vLLM image for --serve (default: public.ecr.aws/whitecircle/halo:vllm-0.32.0)
+  --vllm_image <image>       Halo vLLM image for --serve (default: public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0)
   --docker_context <ctx>     Optional Docker context (default: current Docker context)
   -h, --help                 Show this help
 EOF
