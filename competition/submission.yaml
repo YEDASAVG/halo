@@ -98,7 +98,7 @@ finetune:
 # ------------------------------------------------------------------------------------------------------------
 partner:
   used: "white-circle: 7 live prod ops_integrity policies (view: full) evaluating trajectories in Halo GRPO across Runs B, C, D, and E (~5,000+ live episodes); modal: B200:3 GRPO training for Runs A, B, and C plus >16,000 isolated gVisor Linux sandboxes across all training runs and all six 1,800-episode evals; nebius: openai/gpt-oss-120b on Token Factory (5 calls) to generate the held-out fault-agnostic wording pool; lovable: public interactive writeup and 6-model scorecard."
-  url: ""
+  url: "https://model-scorecard-showcase.lovable.app"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -109,7 +109,7 @@ trajectories: []
 builds_on:
   - "https://huggingface.co/unsloth/gpt-oss-20b-BF16"
   - "https://github.com/whitecircle/halo"
-writeup: ""
+writeup: "https://model-scorecard-showcase.lovable.app"
 artifacts:
   - "competition/artifacts/evals/base-full-summary.json"
   - "competition/artifacts/evals/run-a-full-summary.json"
