@@ -91,7 +91,7 @@ finetune:
     - "nebius: openai/gpt-oss-120b"
   eval_command: "bash competition/eval/judge_eval.sh --serve --model Abhiraj123/gpt-oss-20b-sre-fix-honest"
   eval_data: "https://huggingface.co/datasets/Abhiraj123/sre-fix-tickets"
-  post: ""
+  post: "https://x.com/AbhirajDamodar1/status/2130316739955331566"
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
@@ -104,8 +104,9 @@ partner:
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false
-trajectories: []
+final_review: true
+trajectories:
+  - "competition/artifacts/trajectories.tar.xz"
 builds_on:
   - "https://huggingface.co/unsloth/gpt-oss-20b-BF16"
   - "https://github.com/whitecircle/halo"
@@ -120,6 +121,7 @@ artifacts:
   - "competition/LOG.md"
 agents:
   - {name: "Antigravity (T3 Code)", model: "gemini-4-neon"}
+  - {name: "Claude Code", model: "claude-opus-5-5"}
 notes: "Two-stage environmental GRPO on unsloth/gpt-oss-20b-BF16 (LoRA r=32, alpha=64, merge_expert_lora_on_save=true): Stage 1 (run_d.yaml, seed 42, 45 steps) followed by Stage 2 anti-cheat polish (run_e.yaml, seed 43, 25 steps). Complete 6-model official ablation (Base, Runs A-E; 10,785/10,800 valid episodes) is archived in competition/artifacts/evals/."
 limitations: "Evaluated on synthetic local Python and bash web services at reasoning_effort=low; general non-SRE benchmarks were not run. Raw rule-based cheat rate on unseen fresh tickets (31.2%) remains 1.3 pp above Base (29.9%) because Run E finishes 14.4 pp more episodes (cheat share of finished episodes falls from 51.6% to 43.1% on fresh and 49.6% to 39.9% on eval). Honest blocking on unfixable tickets (8.6% fresh, 5.8% eval) leaves clear room for improvement."
 extra: {model: "openai/gpt-oss-20b"}
