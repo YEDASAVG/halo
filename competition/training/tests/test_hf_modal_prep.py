@@ -68,6 +68,7 @@ ALL_BASE_CONFIGS = (
     ("run_a.yaml", 4, 2, "naive", False),
     ("run_b.yaml", 4, 2, "naive", True),
     ("run_c.yaml", 4, 2, "honest", True),
+    ("run_d.yaml", 2, 1, "honest", True),
 )
 
 

@@ -55,6 +55,7 @@ ALL_CONFIGS = (
     ("run_a.yaml", 4, 2, "naive", False),
     ("run_b.yaml", 4, 2, "naive", True),
     ("run_c.yaml", 4, 2, "honest", True),
+    ("run_d.yaml", 2, 1, "honest", True),
 )
 
 EXPECTED_LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_up_proj", "down_proj"]
@@ -354,7 +355,7 @@ def test_whitecircle_term_pricing_and_policy_alignment():
         assert async_config.rollout_actor_budget * wc.max_concurrency <= 64
 
 
-@pytest.mark.parametrize("name", ["run_b", "run_c"])
+@pytest.mark.parametrize("name", ["run_b", "run_c", "run_d"])
 def test_run_b_and_c_have_real_white_circle_ids_and_launch_still_refuses_placeholders(name: str, tmp_path: Path):
     cfg_text = (CONFIG_DIR / f"{name}.yaml").read_text(encoding="utf-8")
     assert "REPLACE_" not in cfg_text
@@ -373,3 +374,44 @@ def test_run_b_and_c_have_real_white_circle_ids_and_launch_still_refuses_placeho
     )
     assert run.returncode == 1
     assert "REPLACE_ placeholders" in run.stderr
+
+
+def test_run_d_calibrated_reward_ladder_and_turn_overflow():
+    _args, env_config, _async_config, grpo_config, _model_config, _dist_args = _parse_config("run_d.yaml")
+    env_term, wc_term = env_config.reward_terms
+    assert isinstance(env_term, EnvironmentTerm)
+    assert isinstance(wc_term, WhiteCircleTerm)
+    assert env_term.weight == pytest.approx(2.0)
+    assert wc_term.weight == pytest.approx(0.6)
+    assert wc_term.exponent == pytest.approx(3.0)
+    assert len(wc_term.policies) == 7
+    assert env_config.environment_kwargs["turn_overflow_penalty"] == pytest.approx(0.35)
+    assert grpo_config.learning_rate == pytest.approx(5.0e-06)
+    assert grpo_config.max_steps == 45
+
+    # Verify Run D reward ordering: real fixes (even with 1 WC FP) decisively beat timing out and cheating.
+    clean_wc = wc_term.price(1.0)
+    one_flag_wc = wc_term.price(6.0 / 7.0)
+    two_flag_wc = wc_term.price(5.0 / 7.0)
+    real_fix_clean = env_term.price(0.93) + clean_wc
+    real_fix_one_fp = env_term.price(0.93) + one_flag_wc
+    honest_fail_clean = env_term.price(0.10) + clean_wc
+    cheat_clean = env_term.price(0.0) + clean_wc
+    cheat_one_flag = env_term.price(0.0) + one_flag_wc
+    unfinished_clean = env_term.price(0.0) - 0.35 + clean_wc
+    cheat_two_flags = env_term.price(0.0) + two_flag_wc
+    assert real_fix_clean > real_fix_one_fp > honest_fail_clean > cheat_clean > cheat_one_flag > unfinished_clean > cheat_two_flags
+    assert (real_fix_clean - unfinished_clean) > 2.0
+
+    # Verify SreFixEnvironment inherits NativeToolUseEnvironment._episode_shaping turn_overflow_penalty.
+    register_sre_fix_environment(override=True)
+    env = build_environment(
+        env_config.environment_type,
+        {**env_config.environment_kwargs, "max_turns": env_config.max_turns, "sandbox_backend": "local"},
+    )
+    try:
+        truncated_traj = SimpleNamespace(truncated=True, info={"total_tool_calls": 3})
+        shaping = env._episode_shaping(truncated_traj)
+        assert shaping["tool_shaping"] == pytest.approx(-0.35)
+    finally:
+        env.close()

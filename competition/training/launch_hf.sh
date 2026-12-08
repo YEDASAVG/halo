@@ -239,8 +239,13 @@ cleanup() {
     hf jobs cancel "\${jid}" >/dev/null 2>&1 || true
   done
   if [[ -d "\${LOCAL_OUT}" ]] && [[ -n "\$(ls -A "\${LOCAL_OUT}" 2>/dev/null || true)" ]]; then
-    echo "Syncing \${LOCAL_OUT} -> \${REMOTE_OUT}..." >&2
-    hf buckets sync "\${LOCAL_OUT}" "\${REMOTE_OUT}" --exclude "*.tmp*" >&2 || echo "warning: bucket sync failed" >&2
+    echo "Syncing \${LOCAL_OUT} -> \${REMOTE_OUT} (inference files only; excluding resume_adapter/scheduler/prefetch)..." >&2
+    hf buckets sync "\${LOCAL_OUT}" "\${REMOTE_OUT}" \
+      --exclude "*.tmp*" \
+      --exclude "*/resume_adapter/*" \
+      --exclude "*/resume_adapter.json" \
+      --exclude "*/scheduler.pt" \
+      --exclude "*/prefetch_pending*" >&2 || echo "warning: bucket sync failed" >&2
     echo "Bucket sync finished." >&2
   fi
   exit "\${rc}"

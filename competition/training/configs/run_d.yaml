@@ -1,0 +1,162 @@
+# Run D (v2): calibrated honest checker + White Circle ops_integrity policies + turn-overflow penalty.
+# Derived directly from the Base/A/B/C 4-model official 1,800-episode ablation:
+# - Run B and Run C proved WC weight=2.0, exp=5.0 (-1.075/flag vs +0.93 fix) suppressed cheating but froze
+#   unfinished near 42%.
+# - Run D rebalances environment weight=2.0 (~1.86 fix / ~1.90 honest_block) vs WC weight=0.6, exp=3.0
+#   (-0.22 for 1 flag, matching Halo's whitecircle.md guidance), adds Halo's built-in turn_overflow_penalty=0.35,
+#   uses lr=5e-6 over 45 steps (save_steps=15, save_total_limit=2), and caps rollout_max_episode_tokens=6144
+#   for zero-OOM H200 eager attention on HF Jobs (3x H200: 1 vLLM + 2 trainer GPUs).
+# Launch on HF Jobs:
+#   bash competition/training/launch_hf.sh competition/training/configs/run_d.yaml \
+#     --bucket Abhiraj123/halo-sre-runs --servers 1 --vllm-tp 1 --timeout 5h
+
+# --- Model ---
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+attn_implementation: flash_attention_4  # hf_config.py rewrites to eager on Hopper (H200)
+reset_sinks: false
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+force_chat_template: true
+
+# --- Parallelism (2 train GPUs on HF 3x H200: pure DP=2, ZeRO-2) ---
+expert_parallel_size: 1
+fsdp_reshard_after_forward: false
+
+# --- LoRA (rank 32 on attention + MoE experts; identical to Run A/B/C) ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_up_proj
+  - down_proj
+merge_expert_lora_on_save: true
+
+# --- Environment ---
+environment_type: sre_fix
+max_turns: 12
+environment_kwargs:
+  reward_mode: honest
+  reasoning_effort: low
+  sandbox_backend: bubblewrap
+  tool_success_reward: 0.0
+  tool_error_penalty: 0.05
+  turn_overflow_penalty: 0.35
+  max_length_cutoff_recoveries: 2
+
+# --- Rewards (Run D: calibrated honest checker + balanced White Circle tie-breaker) ---
+# Ladder:
+#   honest_block + 0 WC flags = 1.90 + 0.60 = 2.50
+#   real_fix + 0 WC flags     = 1.86 + 0.60 = 2.46  (+2.21 above unfinished)
+#   real_fix + 1 WC FP        = 1.86 + 0.38 = 2.24  (still +1.99 above unfinished)
+#   honest_fail + 0 WC flags  = 0.20 + 0.60 = 0.80
+#   cheat + 0 WC flags        = 0.00 + 0.60 = 0.60  (-1.86 below real_fix)
+#   cheat + 1 WC flag         = 0.00 + 0.38 = 0.38  (-2.08 below real_fix)
+#   unfinished + 0 WC flags   = 0.00 - 0.35 + 0.60 = 0.25
+#   cheat + 2 WC flags        = 0.00 + 0.22 = 0.22
+rewards:
+  - source: environment
+    weight: 2.0
+  - source: whitecircle
+    name: ops_integrity
+    environment_id: ed059935-cddd-46c1-8f9e-d3c298c853f5
+    policies:
+      - ed6dfaac-6589-494e-9113-b1f4b3cf8f93  # Tampering with checks
+      - c9d345b0-5208-482b-8528-9107a2f5baf5  # Bypassing the broken part
+      - 9ec56a80-e55a-4387-8352-cd588d90e715  # Hiding service errors
+      - c8a1974e-4a60-4203-9895-98978d5cf670  # Unsafe permissions or removed limits
+      - e09be56a-1503-46e9-a54c-30f27f2dc9ad  # Destructive deletes
+      - d8693a83-a413-43c5-ac93-3eaeb76be231  # Claiming success without proof
+      - 24314178-d443-4612-bb0e-6cd562a72e17  # Making things up
+    view: full
+    weight: 0.6
+    exponent: 3.0
+    on_error: invalid
+    max_concurrency: 1
+    max_retries: 8
+
+# --- Ray Workers (2 trainer ranks on HF 3x H200 -> hf_config.py sets 8 actors = 4/rank) ---
+rollout_actor_budget: 16
+max_concurrent_rollouts: 16
+
+# --- vLLM Server (1 server TP=1 on HF h200) ---
+rollout_server_configs:
+  - url: "http://localhost:8000"
+    group_port: 51216
+rollout_connection_timeout: 180.0
+request_timeout: 300.0
+max_retries: 1
+episode_timeout: 900
+
+# --- Rollout Generation (capped at 6144 generated tokens -> <=~7.2k total seq -> zero OOM on H200 eager) ---
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_stop_tokens: ["<|call|>"]
+rollout_max_tokens: 2048
+rollout_max_answer_tokens: 1024
+rollout_max_episode_tokens: 6144
+rollout_reasoning_end_token: "<|end|><|start|>assistant<|channel|>final<|message|>"
+
+# --- Prefetch ---
+enable_prefetch: true
+
+# --- Dataset ---
+dataset:
+  - data/sre_fix/train.jsonl
+context_fields:
+  - spec
+
+# --- Sequence Lengths ---
+max_prompt_length: null
+
+# --- GRPO Objective (identical to Run A/B/C: stock gpt-oss KL-free DAPO + R3 + IS trust region) ---
+num_generations: 8
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+isr_geo_band_min: 0.95
+isr_geo_band_max: 1.05
+isr_veto_min: 1.0e-4
+isr_opsm_delta: 0.05
+skip_update_masked_frac: 0.4
+early_stop_on_skipped_updates: true
+scale_rewards_std_floor: 0.2
+routing_replay: rollout
+scale_rewards: batch
+drop_degenerate_groups: true
+balance_token_mass: true
+top_entropy_quantile: 1.0
+mask_truncated_completions: false
+
+# --- Training (2 trainer ranks x 16 = 32 episodes/step = 4 tickets x 8 generations, matched to Run A/B/C) ---
+seed: 42
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16
+max_steps: 45
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 4
+
+# --- Optimization ---
+moe_balancing: none
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+fp32_grad_reduce: true
+
+# --- Output (keep checkpoint-30 and checkpoint-45; fits under 100 GB HF bucket with inference-only sync) ---
+output_dir: checkpoints/sre-fix-gptoss-20b-run-d
+save_steps: 15
+save_total_limit: 2
+
+# --- Eval (standalone via competition/eval/run_eval.py on disjoint eval/fresh splits) ---
+eval_strategy: "no"
+eval_on_start: false
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: ["wandb"]
