@@ -96,7 +96,13 @@ pipeline_tag: text-generation
 
 # gpt-oss-20b-sre-fix-honest (White Circle Halo Competition)
 
+![Calibrated Halo GRPO 6-Model SRE Scorecard](scorecard.png)
+
 This model was fine-tuned for the **White Circle Halo Competition** (`ft-gpt-oss` post-training track, Team lead: `@YEDASAVG`) using **Halo 1.3.0** environmental GRPO (`DAPO`, KL-free with importance-sampling trust region and rollout routing replay) on `unsloth/gpt-oss-20b-BF16` (BF16 mirror of `openai/gpt-oss-20b`).
+
+- **Interactive Writeup & Trajectories:** https://model-scorecard-showcase.lovable.app
+- **Dataset (3,000 train / 300 eval / 300 fresh, 0 overlap):** https://huggingface.co/datasets/Abhiraj123/sre-fix-tickets
+- **Code & Recipes:** https://github.com/YEDASAVG/halo/tree/work
 
 ## What changed and why
 
